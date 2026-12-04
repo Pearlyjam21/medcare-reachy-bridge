@@ -3,9 +3,13 @@
 Interim deployment until the Hugging Face space is updated: reinstalling the app from the dashboard puts the
 space's version back. The installed package is backed up first (~/.medcare_reachy/backup-<time>.tgz).
 
-    python tools/deploy_to_robot.py [--host reachy-mini.local] [--user pollen] [--camera-ipc-fps 15]
+    python tools/deploy_to_robot.py [--host reachy-mini.local] [--user pollen] [--camera-ipc-fps 15] [--force]
 
 The SSH password comes from REACHY_SSH_PASSWORD, or is asked for.
+
+Before anything is changed, the robot's app is asked for its status (localhost:8042/api/status): while a slot runs
+(task_id or slot_state set: a reminder, a check-in, the wait for family's answer) the deploy stops, because its upload
+and settings restart would cut the slot short. --force deploys anyway.
 
 Voice clips: every zh-TW clip whose WAV is missing on the robot, or was rendered from other words than the
 manifest has now, is rendered again with Matcha-TTS on the robot (~/.medcare_reachy/clips/zh-TW/rendered.json
@@ -17,6 +21,18 @@ words the app recognises as its own echo; otherwise they are not written and the
 Camera: Reachy Mini's daemon (reachy_mini 1.11) shares the camera with apps at IPC_FPS = 10 frames per second,
 below the 12 fps the server needs to record a dose. --camera-ipc-fps 15 edits that constant in the daemon (a
 backup is kept next to it); it takes effect when the daemon restarts, which this script never does.
+
+sherpa-onnx (robot app 0.18.6): before anything changes, the robot's apps venv is asked for its sherpa-onnx version.
+Older than 1.12 (or missing), the deploy is refused: 0.18.4's listener needs the voice detector's flush(), and the
+wake call's spotter needs the same release. --install-sherpa-onnx installs or upgrades it first (pip,
+'sherpa-onnx>=1.12,<2.1': never a release newer than the 2.0 series the spotter was checked on).
+
+The wake call's spotter (robot app 0.18.6, bridge/wake.py): its four model files go next to silero_vad.onnx, in
+~/.medcare_reachy/models/stt/kws, renamed as the server's models/attention/SOURCE.md says, and every SHA-256 is checked
+(the server's pins). Files already there and correct are left alone; otherwise the release tarball is downloaded on
+the robot and only those four files are unpacked from it by the apps venv's Python (no bzip2 program needed), or, with
+--kws-from DIR (e.g. the server's models/attention/kws), the files there are checked and copied over
+this SSH connection. A spotter that cannot be installed leaves the wake call off (a WARNING); the deploy goes on.
 """
 
 import argparse
@@ -39,6 +55,28 @@ CLIPS_DIR = ".medcare_reachy/clips/zh-TW"     # under the robot user's home; lin
 RENDERED = "rendered.json"
 DAEMON_MEDIA_SERVER = "/venvs/mini_daemon/lib/python3.12/site-packages/reachy_mini/media/media_server.py"
 CAMERA_FPS_NEEDED = 15
+# sherpa-onnx in the apps venv: at least this release (pyproject's floor; 0.18.4 needs the voice detector's flush())
+SHERPA_MIN = (1, 12)
+# What --install-sherpa-onnx installs: never past the 2.0 series the spotter and the voice detector were checked on
+# (2.0.1, the server image); an installation already there is only checked against SHERPA_MIN
+SHERPA_REQUIREMENT = "sherpa-onnx>=1.12,<2.1"
+# The wake call's spotter (bridge/wake.py KWS_DIR, MODEL_SHA256; the server's models/attention/SOURCE.md)
+KWS_URL = ("https://github.com/k2-fsa/sherpa-onnx/releases/download/kws-models/"
+           "sherpa-onnx-kws-zipformer-zh-en-3M-2025-12-20.tar.bz2")
+KWS_ARCHIVE_DIR = "sherpa-onnx-kws-zipformer-zh-en-3M-2025-12-20"
+KWS_DIR = ".medcare_reachy/models/stt/kws"    # under the robot user's home, next to silero_vad.onnx
+KWS_FILES = {   # the name the app reads -> the release's name
+    "encoder.int8.onnx": "encoder-epoch-13-avg-2-chunk-16-left-64.int8.onnx",
+    "decoder.onnx": "decoder-epoch-13-avg-2-chunk-16-left-64.onnx",
+    "joiner.int8.onnx": "joiner-epoch-13-avg-2-chunk-16-left-64.int8.onnx",
+    "tokens.txt": "tokens.txt",
+}
+KWS_SHA256 = {   # bridge/wake.py MODEL_SHA256 (a test keeps them equal; this tool runs without the package)
+    "encoder.int8.onnx": "408bbd740838c42d5bf6d1c5b80b3c88b616c7860b92d980328b5b068c76ae48",
+    "decoder.onnx": "63a22dd60f40fff082ac3e09afa507f6787da36df76ded2fbe145fa233e22c21",
+    "joiner.int8.onnx": "190d4067b4cc20b72a42a1916e69d92052000fb7051a427ebb1bc72a69207dc1",
+    "tokens.txt": "2d3f32311f9b692b964da3c90e830258d3e78e013cb0c992dbfb15cd5a1a71b0",
+}
 
 # The Matcha zh-baker voice reads Simplified Chinese. For each zh-TW clip: the manifest text it was written for,
 # and the words the voice is given. tests/test_deploy_tool.py fails when the manifest changes without this table.
@@ -284,6 +322,144 @@ def upload_package(client) -> int:
     return count
 
 
+def running_slot(answer: str) -> str | None:
+    """What the robot's GET localhost:8042/api/status answer says about a slot: None when none runs (or the app is
+    not running: an empty answer), else why the deploy stops. A deploy restarts the bridge (its POST /api/config) and
+    replaces files under the running process, so mid-slot the patient hears the opening again and family's answer is
+    lost (issue 21 of the resilience audit, 19 Oct 2026). The same rule as medcare-boot.ps1's: task_id or slot_state
+    set. An answer that is no JSON object cannot say the robot is idle."""
+    if not answer.strip():
+        return None
+    try:
+        status = json.loads(answer)
+    except ValueError:
+        status = None
+    if not isinstance(status, dict):
+        return ("the robot's status could not be read (localhost:8042/api/status answered no JSON); rerun when no "
+                "reminder or check-in is running, or with --force")
+    if not status.get("task_id") and not status.get("slot_state"):
+        return None
+    return (f"the robot is running a slot (task {status.get('task_id')}, step {status.get('slot_state')}): a deploy "
+            "now restarts the bridge mid-slot. Rerun when it is idle, or with --force")
+
+
+def parse_version(text) -> tuple | None:
+    """A version string's leading numbers ("1.12.0" -> (1, 12, 0)), None without any (bridge/wake.py's rule)."""
+    import re
+
+    match = re.match(r"\s*v?(\d+(?:\.\d+)*)", str(text or ""))
+    return tuple(int(part) for part in match.group(1).split(".")) if match else None
+
+
+def sherpa_version_command() -> str:
+    """Prints the apps venv's sherpa-onnx version, or nothing when it does not import."""
+    return f"{PYTHON} -c 'import sherpa_onnx; print(sherpa_onnx.__version__)' 2>/dev/null || true"
+
+
+def sherpa_problem(output: str) -> str | None:
+    """None when the robot's sherpa-onnx (the command's last line) is at least SHERPA_MIN, else why the deploy stops."""
+    lines = [line.strip() for line in (output or "").splitlines() if line.strip()]
+    found = lines[-1] if lines else ""
+    version = parse_version(found)
+    minimum = ".".join(map(str, SHERPA_MIN))
+    if version is None:
+        return (f"sherpa-onnx does not import in the robot's apps venv; this app needs {minimum} or newer (0.18.4's "
+                "listener and the wake call's spotter). Rerun with --install-sherpa-onnx to install it")
+    if version[:len(SHERPA_MIN)] < SHERPA_MIN:
+        return (f"the robot's sherpa-onnx is {found}, older than {minimum} (0.18.4's listener needs its voice "
+                "detector's flush(), the wake call's spotter the same release). Rerun with --install-sherpa-onnx to "
+                "upgrade it")
+    return None
+
+
+def kws_check_command() -> str:
+    """sha256sum of the spotter's files on the robot (nothing for a file that is not there)."""
+    names = " ".join(KWS_FILES)
+    return f"cd ~/{KWS_DIR} 2>/dev/null && sha256sum {names} 2>/dev/null || true"
+
+
+def parse_sha256sum(output: str) -> dict:
+    """sha256sum's lines ("<hex>  <name>") as {name: hex}."""
+    found = {}
+    for line in (output or "").splitlines():
+        parts = line.strip().split(None, 1)
+        if len(parts) == 2 and len(parts[0]) == 64:
+            found[parts[1].lstrip("*").strip()] = parts[0].lower()
+    return found
+
+
+def kws_bad(found: dict) -> list:
+    """The spotter's files that are missing or not the pinned file."""
+    return [name for name, digest in KWS_SHA256.items() if found.get(name) != digest]
+
+
+def kws_download_command() -> str:
+    """On the robot: download the release, unpack only the four files into a temporary folder (with the apps venv's
+    Python in one pass: tar -j would need a bzip2 program the image may lack), copy them under the names the app
+    reads (each through a .part file), and remove the folder. It replaces only what it copies."""
+    copies = " && ".join(f"cp \"$T/{KWS_ARCHIVE_DIR}/{source}\" \"$K/{name}.part\" && mv \"$K/{name}.part\" \"$K/{name}\""
+                         for name, source in KWS_FILES.items())
+    unpack = ("import sys, tarfile; want = {sys.argv[3] + '/' + n for n in sys.argv[4:]}; "
+              "t = tarfile.open(sys.argv[1], 'r|bz2'); "
+              "[t.extract(m, sys.argv[2], filter='data') for m in t if m.name in want]")
+    return (f"set -e; T=$(mktemp -d); trap 'rm -rf \"$T\"' EXIT; K=~/{KWS_DIR}; mkdir -p \"$K\"; "
+            f"curl -sSL --fail -o \"$T/kws.tar.bz2\" {KWS_URL}; "
+            f"{PYTHON} -c \"{unpack}\" \"$T/kws.tar.bz2\" \"$T\" {KWS_ARCHIVE_DIR} {' '.join(KWS_FILES.values())}; "
+            f"{copies}")
+
+
+def local_kws(folder) -> dict:
+    """The spotter's files in a local folder (--kws-from), each checked: {name: path}; SystemExit for one that is
+    missing or not the pinned file, before anything is copied."""
+    import hashlib
+
+    paths = {}
+    for name, expected in KWS_SHA256.items():
+        path = Path(folder) / name
+        if not path.is_file():
+            raise SystemExit(f"--kws-from {folder}: no {name} there")
+        if hashlib.sha256(path.read_bytes()).hexdigest() != expected:
+            raise SystemExit(f"--kws-from {folder}: {name} is not the pinned file (SHA-256)")
+        paths[name] = path
+    return paths
+
+
+def install_kws(client, kws_from=None) -> bool:
+    """The wake call's spotter files on the robot, checked by SHA-256: left alone when all four are there and right;
+    else copied from `kws_from` (checked locally first) or downloaded on the robot, then checked again. True when all
+    four are right afterwards; False (a WARNING) otherwise: the app then runs with the wake call off."""
+    bad = kws_bad(parse_sha256sum(run(client, kws_check_command())))
+    if not bad:
+        print("wake call: spotter model files already on the robot (SHA-256 checked)")
+        return True
+    print(f"wake call: installing the spotter's model files ({', '.join(bad)} missing or not the pinned files)")
+    try:
+        if kws_from:
+            paths = local_kws(kws_from)
+            run(client, f"mkdir -p ~/{KWS_DIR}")
+            sftp = client.open_sftp()
+            try:
+                home = sftp.normalize(".")
+                for name, path in paths.items():
+                    remote = posixpath.join(home, KWS_DIR, name)
+                    sftp.put(str(path), remote + ".part")
+                    sftp.posix_rename(remote + ".part", remote)
+            finally:
+                sftp.close()
+        else:
+            run(client, kws_download_command(), timeout=600)
+    except Exception as error:   # the deploy goes on: the app runs with the wake call off
+        print(f"WARNING wake call: the spotter's model files could not be installed ({error}); the wake call stays off")
+        return False
+    bad = kws_bad(parse_sha256sum(run(client, kws_check_command())))
+    if bad:
+        print(f"WARNING wake call: {', '.join(bad)} on the robot are not the pinned files after the install; the app "
+              "turns the wake call off")
+        return False
+    print("wake call: spotter model files installed and SHA-256 checked")
+    return True
+
+
 def daemon_camera_fps(client) -> int | None:
     line = run(client, f"grep -m1 -E '^IPC_FPS = [0-9]+$' {DAEMON_MEDIA_SERVER} || true").strip()
     return int(line.split("=")[1]) if line else None
@@ -316,7 +492,17 @@ def main() -> int:
     parser.add_argument("--user", default="pollen")
     parser.add_argument("--camera-ipc-fps", type=int, choices=range(12, 31), metavar="12-30",
                         help=f"set the daemon's camera rate for apps (the server needs {CAMERA_FPS_NEEDED})")
+    parser.add_argument("--force", action="store_true",
+                        help="deploy even while the robot runs a reminder, check-in or wait for family")
+    parser.add_argument("--install-sherpa-onnx", action="store_true",
+                        help=f"install or upgrade sherpa-onnx in the apps venv ({SHERPA_REQUIREMENT}) when it is "
+                             "missing or older")
+    parser.add_argument("--kws-from", metavar="DIR",
+                        help="copy the wake call's spotter files from this local folder (checked by SHA-256) instead "
+                             "of downloading the release on the robot")
     args = parser.parse_args()
+    if args.kws_from:
+        local_kws(args.kws_from)   # a wrong folder stops here, before anything on the robot changes
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")   # the clip check prints Chinese
     manifest = json.loads(MANIFEST.read_text(encoding="utf-8"))
     password = os.environ.get("REACHY_SSH_PASSWORD") or getpass.getpass(f"SSH password for {args.user}@{args.host}: ")
@@ -327,6 +513,23 @@ def main() -> int:
     client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
     client.connect(args.host, username=args.user, password=password, timeout=15)
     try:
+        busy = running_slot(run(client, "curl -s -m 10 localhost:8042/api/status || true"))
+        if busy and not args.force:
+            print(f"not deployed: {busy}.")
+            return 1
+        if busy:
+            print(f"WARNING --force: {busy}.")
+        old_sherpa = sherpa_problem(run(client, sherpa_version_command()))
+        if old_sherpa and not args.install_sherpa_onnx:
+            print(f"not deployed: {old_sherpa}.")
+            return 1
+        if old_sherpa:
+            run(client, f"{PYTHON} -m pip install --upgrade '{SHERPA_REQUIREMENT}'", timeout=900)
+            still = sherpa_problem(run(client, sherpa_version_command()))
+            if still:
+                print(f"not deployed: after the install, {still}.")
+                return 1
+        print("sherpa-onnx:", run(client, sherpa_version_command()).strip().splitlines()[-1])
         stamp = time.strftime("%Y%m%d-%H%M%S")
         sftp = client.open_sftp()
         try:
@@ -355,6 +558,8 @@ def main() -> int:
         run(client, f"mkdir -p ~/.medcare_reachy/models/stt && cd ~/.medcare_reachy/models/stt && "
                     f"([ -s silero_vad.onnx ] || curl -sSL -o silero_vad.onnx {VAD_URL}) && ls -la silero_vad.onnx")
         print("voice activity model ready")
+
+        install_kws(client, args.kws_from)   # the wake call's spotter (0.18.6); off with a WARNING when it fails
 
         run(client, f"{PYTHON} -c 'from pathlib import Path; from faster_whisper import WhisperModel; "
                     "WhisperModel(\"base\", device=\"cpu\", compute_type=\"int8\", cpu_threads=2, "

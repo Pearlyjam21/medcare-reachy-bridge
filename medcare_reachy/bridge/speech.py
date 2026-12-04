@@ -116,12 +116,34 @@ def _ms(seconds: float) -> int:
 
 
 class Speaker:
-    def __init__(self, robot, models_dir: Path = TTS_DIR, *, load=_matcha, clock=time.monotonic):
+    """Reachy's Matcha voice, or (`matcha` False, what the app uses since 0.18.0) no synthesis at all: the user asked
+    on 15 Nov 2026 that 小慈 speak only in the live voice (the server's kept copies of its lines, its sentence clips and
+    GPT-Live). Then `available` stays True, because Reachy still has a voice and may chat, but `say` and `synth` say
+    nothing, so a line with no copy in the live voice is not said (logged), never said in Matcha."""
+
+    def __init__(self, robot, models_dir: Path = TTS_DIR, *, load=_matcha, clock=time.monotonic, matcha: bool = True):
         self.robot, self.models_dir, self._load, self.clock = robot, Path(models_dir), load, clock
+        self.matcha = matcha
+        self._unvoiced = 0   # lines not said for want of a copy in the live voice (matcha False)
+        if not matcha:
+            self.available = True
+            return
         missing = [name for name in TTS_FILES if not (self.models_dir / name).is_file()]
         self.available = not missing
         if missing:
             log.warning("check-in voice is off: missing %s in %s", ", ".join(missing), self.models_dir)
+
+    def _no_matcha(self, text: str) -> bool:
+        """True (and logged: the first time, then every 20th) when Matcha is removed and `text` is therefore not
+        said; the words are never logged."""
+        if self.matcha:
+            return False
+        if chunks(text):
+            self._unvoiced += 1
+            if self._unvoiced == 1 or self._unvoiced % 20 == 0:
+                log.warning("a line with no copy in the live voice was not said (%d so far; Matcha is removed)",
+                            self._unvoiced)
+        return True
 
     def _tts(self):
         global _engine
@@ -132,7 +154,7 @@ class Speaker:
 
     def preload(self) -> None:
         """Load the voice in the background so the first reply isn't delayed."""
-        if self.available:
+        if self.available and self.matcha:
             threading.Thread(target=self._safe_load, name="medcare-tts-load", daemon=True).start()
 
     def _safe_load(self) -> None:
@@ -153,6 +175,8 @@ class Speaker:
         number of chunks played (tts_chunks) and the total synthesis time (tts_synth_ms).
         `on_audio()` is called once, just before the first chunk is handed to the speaker.
         """
+        if self._no_matcha(text):
+            return False
         pieces = chunks(text)
         if not pieces or not self.available:
             return False
@@ -205,6 +229,8 @@ class Speaker:
         (bridge/live.py) owns the speaker and queues the samples itself; it calls this for one chunk at a time, so
         its first sound waits for one chunk only. Blocks for the synthesis (about real time on the Pi). None when there
         is no voice, nothing to say, or no sound came out."""
+        if self._no_matcha(text):
+            return None
         pieces = chunks(text)
         if not pieces or not self.available:
             return None

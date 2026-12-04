@@ -123,3 +123,289 @@ def test_a_deploy_fails_unless_every_planned_clip_was_written():
 
 def test_the_render_script_reports_in_the_words_the_deploy_reads():
     assert '"wrote", clip["id"], "heard-ok"' in deploy.RENDER and '"not-heard-as-written"' in deploy.RENDER
+
+
+# ── the deploy waits for an idle robot (C15 of the resilience audit, 19 Oct 2026) ──
+@pytest.mark.parametrize("answer, busy", [
+    ("", False),                                                                       # the app is not running
+    ('{"state": "running", "task_id": null, "slot_state": null}', False),
+    ('{"state": "running", "task_id": "t-1", "slot_state": "AWAIT_FAMILY"}', True),
+    ('{"state": "running", "task_id": null, "slot_state": "SEARCHING"}', True),
+    ('{"state": "running", "task_id": "t-1", "slot_state": null}', True),
+    ("<html>not the app</html>", True),                                                # cannot tell: not idle
+])
+def test_a_slot_on_the_robot_stops_the_deploy(answer, busy):
+    found = deploy.running_slot(answer)
+    assert (found is not None) is busy
+    if busy:
+        assert "--force" in found
+
+
+class Output(io.BytesIO):
+    """An exec_command stream as paramiko gives it: read(), and channel.recv_exit_status()."""
+
+    def __init__(self, text: str):
+        super().__init__(text.encode("utf-8"))
+        self.channel = type("Channel", (), {"recv_exit_status": lambda self: 0})()
+
+
+class Uploading(Exception):
+    """The deploy went past the idle check (it opened SFTP to read the clips, then would upload)."""
+
+
+class RobotSSH:
+    """The robot over SSH: its app's status, and its apps venv's sherpa-onnx version (0.18.6), which pip upgrades."""
+
+    def __init__(self, status: str, sherpa: str = "1.12.1"):
+        self.status, self.sherpa, self.commands = status, sherpa, []
+
+    def set_missing_host_key_policy(self, policy):
+        pass
+
+    def connect(self, *args, **kwargs):
+        pass
+
+    def exec_command(self, command, timeout=None):
+        self.commands.append(command)
+        if "pip install" in command and "sherpa-onnx" in command:
+            self.sherpa = "1.12.1"
+        if "8042/api/status" in command:
+            answer = self.status
+        elif "import sherpa_onnx" in command:
+            answer = self.sherpa + "\n" if self.sherpa else ""
+        else:
+            answer = ""
+        return None, Output(answer), Output("")
+
+    def open_sftp(self):
+        raise Uploading()
+
+    def close(self):
+        pass
+
+
+def run_deploy(monkeypatch, status: str, *flags, sherpa: str = "1.12.1"):
+    import sys
+    import types
+
+    robot = RobotSSH(status, sherpa)
+    monkeypatch.setitem(sys.modules, "paramiko", types.SimpleNamespace(SSHClient=lambda: robot,
+                                                                       AutoAddPolicy=lambda: None))
+    monkeypatch.setenv("REACHY_SSH_PASSWORD", "test")
+    monkeypatch.setattr(sys, "argv", ["deploy_to_robot.py", "--host", "robot", *flags])
+    return robot, deploy.main
+
+
+def test_the_deploy_reads_the_robots_status_first_and_stops_while_a_slot_runs(monkeypatch, capsys):
+    robot, main = run_deploy(monkeypatch, '{"state": "running", "task_id": "t-1", "slot_state": "WATCHING"}')
+    assert main() == 1
+    assert robot.commands == ["curl -s -m 10 localhost:8042/api/status || true"]   # nothing uploaded or backed up
+    out = capsys.readouterr().out
+    assert "t-1" in out and "WATCHING" in out and "--force" in out
+
+
+@pytest.mark.parametrize("status, flags", [
+    ('{"state": "running", "task_id": null, "slot_state": null}', ()),
+    ("", ()),
+    ('{"state": "running", "task_id": "t-1", "slot_state": "WATCHING"}', ("--force",)),
+])
+def test_an_idle_robot_or_force_goes_on_to_the_upload(monkeypatch, capsys, status, flags):
+    robot, main = run_deploy(monkeypatch, status, *flags)
+    with pytest.raises(Uploading):
+        main()
+    assert robot.commands == ["curl -s -m 10 localhost:8042/api/status || true", deploy.sherpa_version_command(),
+                              deploy.sherpa_version_command()]
+    assert ("WARNING" in capsys.readouterr().out) is bool(flags)
+
+
+# ── 0.18.6: sherpa-onnx at least 1.12, and the wake call's spotter files ────
+@pytest.mark.parametrize("sherpa", ["1.11.9", "1.9.30", ""])
+def test_an_old_or_missing_sherpa_onnx_refuses_the_deploy_before_anything_changes(monkeypatch, capsys, sherpa):
+    robot, main = run_deploy(monkeypatch, '{"state": "running", "task_id": null, "slot_state": null}', sherpa=sherpa)
+    assert main() == 1
+    assert robot.commands == ["curl -s -m 10 localhost:8042/api/status || true", deploy.sherpa_version_command()]
+    out = capsys.readouterr().out
+    assert out.startswith("not deployed:") and "1.12" in out and "--install-sherpa-onnx" in out
+
+
+def test_install_sherpa_onnx_upgrades_it_and_goes_on(monkeypatch, capsys):
+    robot, main = run_deploy(monkeypatch, "", "--install-sherpa-onnx", sherpa="1.10.0")
+    with pytest.raises(Uploading):
+        main()
+    # never past the 2.0 series the spotter was checked on
+    assert robot.commands[2] == f"{deploy.PYTHON} -m pip install --upgrade 'sherpa-onnx>=1.12,<2.1'"
+    assert "sherpa-onnx: 1.12.1" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("output, problem", [
+    ("1.12.0\n", False), ("2.0.1\n", False), ("warning: something\n1.12.3\n", False), ("1.11.9\n", True),
+    ("", True), ("Traceback ...\nModuleNotFoundError\n", True)])
+def test_the_sherpa_onnx_version_is_read_from_the_last_line(output, problem):
+    assert (deploy.sherpa_problem(output) is not None) is problem
+    assert deploy.parse_version("1.12.1") == (1, 12, 1) and deploy.parse_version("x") is None
+
+
+def test_the_spotter_files_and_pins_are_the_apps_and_the_servers():
+    from medcare_reachy.bridge import wake
+
+    assert deploy.KWS_SHA256 == wake.MODEL_SHA256 and set(deploy.KWS_FILES) == set(wake.MODEL_SHA256)
+    assert Path.home() / deploy.KWS_DIR == wake.KWS_DIR
+    assert deploy.KWS_URL == ("https://github.com/k2-fsa/sherpa-onnx/releases/download/kws-models/"
+                              "sherpa-onnx-kws-zipformer-zh-en-3M-2025-12-20.tar.bz2")
+    assert deploy.KWS_URL.endswith(f"/{deploy.KWS_ARCHIVE_DIR}.tar.bz2")
+    # the release's names, renamed as the server's models/attention/SOURCE.md says
+    assert deploy.KWS_FILES == {"encoder.int8.onnx": "encoder-epoch-13-avg-2-chunk-16-left-64.int8.onnx",
+                                "decoder.onnx": "decoder-epoch-13-avg-2-chunk-16-left-64.onnx",
+                                "joiner.int8.onnx": "joiner-epoch-13-avg-2-chunk-16-left-64.int8.onnx",
+                                "tokens.txt": "tokens.txt"}
+
+
+def sha256sum_lines(digests: dict) -> str:
+    return "".join(f"{digest}  {name}\n" for name, digest in digests.items())
+
+
+def test_the_robots_sha256sum_is_read_and_each_wrong_or_missing_file_named():
+    right = dict(deploy.KWS_SHA256)
+    assert deploy.kws_bad(deploy.parse_sha256sum(sha256sum_lines(right))) == []
+    wrong = {**right, "joiner.int8.onnx": "0" * 64}
+    del wrong["tokens.txt"]
+    assert deploy.kws_bad(deploy.parse_sha256sum(sha256sum_lines(wrong))) == ["joiner.int8.onnx", "tokens.txt"]
+    assert deploy.kws_bad(deploy.parse_sha256sum("")) == list(deploy.KWS_SHA256)
+
+
+def test_the_download_command_unpacks_renames_through_part_files_and_cleans_up():
+    command = deploy.kws_download_command()
+    assert deploy.KWS_URL in command and "set -e" in command and "trap 'rm -rf \"$T\"' EXIT" in command
+    assert "K=~/.medcare_reachy/models/stt/kws" in command
+    # only the four files, unpacked by the apps venv's Python in one pass (no bzip2 program on the robot needed)
+    assert "tar -" not in command and "bzip2" not in command
+    assert (f"{deploy.PYTHON} -c \"import sys, tarfile; " in command
+            and f"\"$T/kws.tar.bz2\" \"$T\" {deploy.KWS_ARCHIVE_DIR} {' '.join(deploy.KWS_FILES.values())};" in command)
+    for name, source in deploy.KWS_FILES.items():
+        assert (f'cp "$T/{deploy.KWS_ARCHIVE_DIR}/{source}" "$K/{name}.part" && mv "$K/{name}.part" "$K/{name}"'
+                in command)
+    assert deploy.kws_check_command() == ("cd ~/.medcare_reachy/models/stt/kws 2>/dev/null && sha256sum "
+                                          "encoder.int8.onnx decoder.onnx joiner.int8.onnx tokens.txt 2>/dev/null "
+                                          "|| true")
+
+
+class KwsRobot:
+    """The robot as install_kws sees it: what sha256sum answers before and after the install, and the commands."""
+
+    def __init__(self, before: dict, after: dict, fail: bool = False):
+        self.answers, self.commands, self.fail, self.puts = [before, after], [], fail, []
+
+    def exec_command(self, command, timeout=None):
+        self.commands.append(command)
+        if "sha256sum" in command:
+            return None, Output(sha256sum_lines(self.answers.pop(0))), Output("")
+        if self.fail and "curl" in command:
+            out = Output("")
+            out.channel = type("Channel", (), {"recv_exit_status": lambda self: 22})()
+            return None, out, Output("curl: (22) 404")
+        return None, Output(""), Output("")
+
+    def open_sftp(self):
+        robot = self
+
+        class Sftp:
+            def normalize(self, path):
+                return "/home/pollen"
+
+            def put(self, local, remote):
+                robot.puts.append(remote)
+
+            def posix_rename(self, old, new):
+                robot.puts.append(f"{old} -> {new}")
+
+            def close(self):
+                pass
+
+        return Sftp()
+
+
+def test_spotter_files_already_right_are_left_alone(capsys):
+    robot = KwsRobot(dict(deploy.KWS_SHA256), {})
+    assert deploy.install_kws(robot) is True
+    assert robot.commands == [deploy.kws_check_command()]
+    assert "already on the robot" in capsys.readouterr().out
+
+
+def test_missing_spotter_files_are_downloaded_on_the_robot_and_checked_again(capsys):
+    robot = KwsRobot({}, dict(deploy.KWS_SHA256))
+    assert deploy.install_kws(robot) is True
+    assert robot.commands == [deploy.kws_check_command(), deploy.kws_download_command(), deploy.kws_check_command()]
+    assert "installed and SHA-256 checked" in capsys.readouterr().out
+
+
+def test_a_failed_download_or_a_wrong_file_after_it_leaves_the_wake_call_off_with_a_warning(capsys):
+    assert deploy.install_kws(KwsRobot({}, {}, fail=True)) is False
+    assert "WARNING wake call" in capsys.readouterr().out
+    assert deploy.install_kws(KwsRobot({}, {**deploy.KWS_SHA256, "decoder.onnx": "1" * 64})) is False
+    assert "decoder.onnx" in capsys.readouterr().out
+
+
+def test_kws_from_checks_the_local_files_then_copies_them_over_ssh(tmp_path, monkeypatch):
+    import hashlib
+
+    digests = {}
+    for name in deploy.KWS_FILES:
+        (tmp_path / name).write_bytes(name.encode())
+        digests[name] = hashlib.sha256(name.encode()).hexdigest()
+    monkeypatch.setattr(deploy, "KWS_SHA256", digests)
+    robot = KwsRobot({}, dict(digests))
+    assert deploy.install_kws(robot, str(tmp_path)) is True
+    remote = "/home/pollen/.medcare_reachy/models/stt/kws/"
+    assert robot.puts[:2] == [remote + "encoder.int8.onnx.part",
+                              f"{remote}encoder.int8.onnx.part -> {remote}encoder.int8.onnx"]
+    assert not any("curl" in command for command in robot.commands)
+    (tmp_path / "tokens.txt").write_bytes(b"other")
+    with pytest.raises(SystemExit, match="tokens.txt is not the pinned file"):
+        deploy.local_kws(tmp_path)
+
+
+# ── main() wires the spotter's step in: the --kws-from check first, install_kws after the voice model ────
+class Spotted(Exception):
+    """main() reached install_kws."""
+
+
+def test_main_installs_the_spotter_after_the_voice_model_with_the_kws_from_folder(monkeypatch, tmp_path):
+    robot, main = run_deploy(monkeypatch, "", "--kws-from", str(tmp_path))
+    robot.open_sftp = lambda: type("Sftp", (), {"close": lambda self: None})()
+    monkeypatch.setattr(deploy, "local_kws", lambda folder: {})
+    monkeypatch.setattr(deploy, "prepare_clips", lambda sftp, manifest: {"clips": []})
+    monkeypatch.setattr(deploy, "upload_package", lambda client: 0)
+    calls = []
+
+    def install_kws(client, kws_from=None):
+        calls.append((client, kws_from))
+        raise Spotted()
+
+    monkeypatch.setattr(deploy, "install_kws", install_kws)
+    with pytest.raises(Spotted):
+        main()
+    assert calls == [(robot, str(tmp_path))]
+    assert "silero_vad.onnx" in robot.commands[-1]   # the voice model's step ran just before
+
+
+def test_a_wrong_kws_from_folder_stops_the_deploy_before_it_connects(monkeypatch, tmp_path):
+    robot, main = run_deploy(monkeypatch, "", "--kws-from", str(tmp_path))
+    with pytest.raises(SystemExit, match="--kws-from"):
+        main()
+    assert robot.commands == []
+
+
+def test_a_sherpa_onnx_still_old_after_the_install_stops_the_deploy(monkeypatch, capsys):
+    robot, main = run_deploy(monkeypatch, "", "--install-sherpa-onnx", sherpa="1.10.0")
+    upgrade = robot.exec_command
+
+    def exec_command(command, timeout=None):
+        answer = upgrade(command, timeout)
+        if "pip install" in command:
+            robot.sherpa = "1.11.0"   # pip ran, but the venv still has an old sherpa-onnx
+        return answer
+
+    robot.exec_command = exec_command
+    assert main() == 1   # never reaches open_sftp (which raises Uploading)
+    assert "after the install" in capsys.readouterr().out
+    assert robot.commands[-1] == deploy.sherpa_version_command()

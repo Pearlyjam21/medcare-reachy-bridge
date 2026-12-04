@@ -2,7 +2,7 @@
 
 from pydantic import BaseModel
 
-from medcare_reachy.service import ServiceBusy
+from medcare_reachy.service import MicrophoneUnavailable, ServiceBusy
 from medcare_reachy.settings_store import SettingsError, public_view
 
 
@@ -22,10 +22,16 @@ class ConfigUpdate(BaseModel):
     checkin_gestures: bool | None = None
     multimodal_emotion: bool | None = None
     follow_face: bool | None = None
+    follow_face_chat: bool | None = None
+    idle_moves: bool | None = None
+    speech_wobble: bool | None = None
     emotion_compute: str | None = None
+    speaker_lead_seconds: float | None = None
 
 
 def register_routes(api, service) -> None:
+    from fastapi import Request
+
     @api.get("/api/config")
     def get_config():
         return public_view(service.store.load())
@@ -61,3 +67,36 @@ def register_routes(api, service) -> None:
             return service.express(request.affect, request.move, request.seconds)
         except ServiceBusy as exc:
             return JSONResponse({"detail": str(exc)}, status_code=409)
+
+    @api.post("/api/petting/test")
+    def petting_test():
+        from fastapi.responses import JSONResponse
+
+        try:
+            return service.petting_test()
+        except ServiceBusy as exc:
+            return JSONResponse({"detail": str(exc)}, status_code=409)
+
+    @api.post("/api/microphone")
+    async def microphone(request: Request):
+        """The Reachy card's microphone button (quick fix 9): the server calls this right after the button's PATCH,
+        with the key every heartbeat sends in `control`. Body {"muted": true|false}; answers {"muted", "volume"} (the
+        daemon's volume after the change, null when it could not be read). 401 for a wrong or missing key, checked
+        before the body is read (nothing changes); 422 when "muted" is no JSON boolean; 503 "daemon_unavailable" when
+        the daemon could not take it, "bridge_not_running" without a bridge. Allowed while a reminder or a chat runs."""
+        from fastapi.concurrency import run_in_threadpool
+        from fastapi.responses import JSONResponse
+
+        if not service.control_allowed(request.headers.get("authorization")):
+            return JSONResponse({"detail": "invalid_control_key"}, status_code=401)
+        try:
+            body = await request.json()
+        except ValueError:   # no body, or one that is no JSON
+            body = None
+        muted = body.get("muted") if isinstance(body, dict) else None
+        if not isinstance(muted, bool):
+            return JSONResponse({"detail": "muted must be true or false"}, status_code=422)
+        try:
+            return await run_in_threadpool(service.set_microphone, muted)
+        except MicrophoneUnavailable as exc:
+            return JSONResponse({"detail": exc.detail}, status_code=503)

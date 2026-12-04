@@ -417,8 +417,9 @@ def test_a_clip_handed_over_without_waiting_still_plays_before_the_next_one(tmp_
     assert robot.play_clip(tmp_path / "ack.wav", wait=False) is True
     assert time.monotonic() - began < 0.1                      # returns as soon as it is handed over
     robot.play_clip(tmp_path / "reply.wav")
-    assert started[1] - started[0] >= 0.19                     # start_playing() restarts the stream's timing
-    assert time.monotonic() - began >= 0.29
+    tick = time.get_clock_info("monotonic").resolution         # 15.6 ms on Windows before Python 3.13
+    assert started[1] - started[0] >= 0.19 - tick              # start_playing() restarts the stream's timing
+    assert time.monotonic() - began >= 0.29 - tick
 
 
 def test_the_player_hands_over_a_clip_and_says_how_long_it_is(tmp_path):

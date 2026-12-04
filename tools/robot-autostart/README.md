@@ -3,10 +3,20 @@
 **What.** A systemd timer on the robot that starts the `medcare_reachy` app through the Reachy Mini daemon's app
 manager whenever it is not running: 25 s after boot, then every 2 minutes.
 
-**Why.** The daemon (1.8.3) has no startup-app setting (`GET /api/apps/startup-app` is 404): after a reboot nothing
-starts the app, and a restart of `reachy-mini-daemon` ends the app with it. Verified on 14 Oct 2026. An app is started
-only by `POST http://127.0.0.1:8000/api/apps/start-app/medcare_reachy`; its state comes from
-`GET /api/apps/current-app-status` (`{"info":{"name":...},"state":"running"|...}`).
+**Why.** Daemon 1.8.3 had no startup-app setting (`GET /api/apps/startup-app` was 404; verified on 14 Oct 2026). The
+robot's daemon is now reachy_mini 1.11.0 (checked on 19 Oct 2026), which has one (`daemon/startup_app_config.py`, kept
+in `~/.config/reachy_mini/daemon_config.json`, which does not exist on our robot), but the timer is still needed:
+
+- the robot's `launcher.sh` runs the daemon with `--no-wake-up-on-start`, so the robot boots asleep, and the daemon
+  starts its startup app only at the first wake-up or an antenna touch (`daemon/app/startup_app.py`), never at boot by
+  itself;
+- a restart of `reachy-mini-daemon` still ends the app with it, and nothing starts an app that crashed or was stopped.
+
+An app is started by `POST http://127.0.0.1:8000/api/apps/start-app/medcare_reachy`; its state comes from
+`GET /api/apps/current-app-status` (`{"info":{"name":...},"state":"running"|...}`). Both work the same in 1.11.0
+(start-app answered 200 in the robot's journal on 19 Oct 2026), and the script's wait for the daemon takes any HTTP
+answer (`curl -s` without `-f`). On 19 Oct 2026 the timer was not installed on the robot (no medcare units in
+`/etc/systemd/system`); see Install.
 
 Files:
 

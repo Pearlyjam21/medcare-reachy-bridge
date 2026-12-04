@@ -39,6 +39,14 @@ function emotionText(emotion) {
   return `${where}${branches ? ` (${branches})` : ""}${rate}${why}`;
 }
 
+// The wake call (0.18.6): whether 小慈 listens for its name while idle, and why not. The server's heartbeat decides;
+// this page only shows it.
+function wakeText(wake) {
+  if (!wake) return null;
+  if (wake.armed) return "listening for 小慈 / 日希 / Reachy";
+  return `not listening${wake.reason ? ` (${wake.reason})` : ""}`;
+}
+
 function show(status) {
   const state = document.getElementById("state");
   state.textContent = STATE_TEXT[status.state] || status.state;
@@ -53,6 +61,7 @@ function show(status) {
     ["Snapshots", status.vision_fps == null ? null : `${status.vision_fps} fps`],
     ["Emotion", emotionText(status.emotion)],
     ["Current step", status.slot_state],
+    ["Wake by name", wakeText(status.wake)],
     ["Missing voice clips", status.missing_clips],
   ];
   for (const [label, value] of rows) {
@@ -84,7 +93,11 @@ async function loadConfig() {
   form.checkin_gestures.checked = config.checkin_gestures !== false;
   form.multimodal_emotion.checked = config.multimodal_emotion !== false;
   form.follow_face.checked = config.follow_face !== false;
+  form.follow_face_chat.checked = config.follow_face_chat !== false;
+  form.idle_moves.checked = config.idle_moves !== false;
+  form.speech_wobble.checked = config.speech_wobble !== false;
   form.emotion_compute.value = config.emotion_compute || "auto";
+  form.speaker_lead_seconds.value = config.speaker_lead_seconds ?? 0.3;
   document.getElementById("token-hint").textContent = config.device_token_set
     ? "A robot key is saved. Leave empty to keep it, or paste a new one."
     : "Shown once when you pair the robot in the web app.";
@@ -101,9 +114,15 @@ form.addEventListener("submit", oneAtATime(async () => {
     checkin_gestures: form.checkin_gestures.checked,
     multimodal_emotion: form.multimodal_emotion.checked,
     follow_face: form.follow_face.checked,
+    follow_face_chat: form.follow_face_chat.checked,
+    idle_moves: form.idle_moves.checked,
+    speech_wobble: form.speech_wobble.checked,
     emotion_compute: form.emotion_compute.value,
     multimodal_emotion: form.multimodal_emotion.checked,
     emotion_compute: form.emotion_compute.value,
+    // An empty field (cleared, or text the browser cannot read as a number) keeps the saved lead: Number("") is 0,
+    // which would turn the speaker lead off without a word
+    speaker_lead_seconds: form.speaker_lead_seconds.value === "" ? null : Number(form.speaker_lead_seconds.value),
   };
   const response = await fetch("/api/config", {
     method: "POST",

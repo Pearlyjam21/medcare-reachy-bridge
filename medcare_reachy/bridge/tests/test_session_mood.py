@@ -35,6 +35,29 @@ def test_watching_a_dose_brackets_the_mood_and_its_summary_goes_with_the_evidenc
     assert mood.calls[-1] == ("begin", 2)
 
 
+def test_the_evidence_carries_the_voice_and_the_words_heard_in_the_watch_never_the_words():
+    """0.18.4: the real engine, its voice and text branches faked: what the done listener heard while the dose was
+    watched goes to the server as `voice` and `words`, the face-scored keys as before (no frame scored here)."""
+    import json
+
+    import numpy as np
+
+    from medcare_reachy.bridge.multimodal import MultimodalEmotion
+    from medcare_reachy.bridge.tests.test_multimodal import FakeSpeech, FakeText
+
+    mood = MultimodalEmotion(None, FakeSpeech("sad"), FakeText("sad"))
+    h = Harness(make_task([dose(1)]), mood=mood)
+    h.find_patient()
+    h.verify_and_prompt()
+    mood.hear(np.zeros(16000, np.float32), 1.0, 2.0, "我吃完了")   # the listener's on_segment, on its thread
+    h.see(identity_status="verified", candidate=READY_UNCERTAIN)
+    h.tick()
+    emotion = h.app.named("confirmation")[0][-1]["emotion"]
+    assert emotion["samples"] == 0 and "top" not in emotion and emotion["modalities"]["speech"] == 1
+    assert emotion["voice"]["n"] == emotion["words"]["n"] == 1 and emotion["voice"]["top"] == "sad"
+    assert "吃完" not in json.dumps(emotion, ensure_ascii=False)
+
+
 def test_stopping_mid_dose_ends_the_mood_window():
     mood = FakeMood()
     h = Harness(make_task([dose(1)]), mood=mood)
@@ -62,4 +85,4 @@ def test_a_broken_mood_never_touches_the_dose_flow():
     h.see(identity_status="verified", candidate=READY_UNCERTAIN)
     h.tick()
     evidence = h.app.named("confirmation")[0][-1]
-    assert "emotion" not in evidence and h.slot.state == "POST_SLOT_OBSERVE"
+    assert "emotion" not in evidence and h.slot.state == "AWAIT_FAMILY"

@@ -184,7 +184,8 @@ def test_say_tells_when_its_first_sound_is_about_to_play(tmp_path, monkeypatch):
     assert Speaker(robot, tmp_path, load=lambda models_dir: tts).say(
         "第一句。第二句。", on_audio=lambda: cues.append((time.monotonic(), len(robot.played)))) is True
     assert len(cues) == 1 and cues[0][1] == 0                             # once, before anything played
-    assert tts.started[0][0] + 0.05 <= cues[0][0] <= robot.played[0][0]   # after the first chunk's synthesis
+    tick = time.get_clock_info("monotonic").resolution   # 15.6 ms on Windows before Python 3.13
+    assert tts.started[0][0] + 0.05 - tick <= cues[0][0] <= robot.played[0][0]   # after the first chunk's synthesis
 
 
 def test_say_with_nothing_to_say_reports_nothing(tmp_path):
@@ -219,3 +220,14 @@ def test_synth_without_a_voice_text_or_sound_gives_nothing(tmp_path, monkeypatch
     speaker = Speaker(Robot(), tmp_path, load=lambda models_dir: MuteTTS())
     assert speaker.synth("") is None and speaker.synth(None) is None
     assert speaker.synth("你好。") is None
+
+
+def test_without_matcha_reachy_may_speak_but_nothing_is_synthesised_or_loaded(tmp_path, caplog):
+    """0.18.0 (no Matcha anywhere, the user's request of 15 Nov 2026): the speaker still says Reachy has a voice (the
+    live voice), so chats run, but it never loads Matcha and says nothing itself; the words are never logged."""
+    loads = []
+    speaker = Speaker(Robot(), tmp_path, load=lambda models_dir: loads.append(models_dir), matcha=False)
+    speaker.preload()
+    assert speaker.available is True
+    assert speaker.say("你好，今天好嗎？") is False and speaker.synth("你好") is None and loads == []
+    assert "你好" not in caplog.text and "not said" in caplog.text

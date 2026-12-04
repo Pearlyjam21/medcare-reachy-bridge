@@ -2,17 +2,22 @@
 
 The robot streams its microphone to the server and plays what comes back; only the server talks to OpenAI. During
 the chat this module is the robot's one audio owner: it reads the microphone (robot.get_audio) and feeds the speaker
-(robot.start_live_audio once, then robot.push_audio in 20 ms blocks on an absolute-deadline clock). The speech
-listener (voice.py) must be paused meanwhile, and no clip may play: play_clip restarts the SDK's playback.
+(robot.start_live_audio once, then robot.push_audio in 20 ms blocks on an absolute-deadline clock; from robot app
+0.18.8 queued sound goes in up to `speaker_lead` ahead of its moment, SPEAKER_LEAD_SECONDS, so GStreamer's own threads
+keep the speaker fed while this loop stalls). The speech listener (voice.py) must be paused meanwhile, and no clip may
+play: play_clip restarts the SDK's playback.
 
 Messages (JSON text frames carry a "type"; binary frames are PCM16 mono at 16 kHz, both ways):
 - robot -> server: start {task_id, language, rate, bridge_version}; then 40 ms microphone frames (silence while
-  Reachy says a line of its own); playing / idle when Reachy's speaker starts and stops making sound; speech when the
-  robot's own voice detector hears the patient begin to speak (a companion chat, below); end {reason} when the robot
-  ends the chat itself.
-- server -> robot: ready {conversation_id, speech_text} (speech_text only from the companion relay: Reachy's opening,
-  which it says itself); GPT-Live's voice; flush (drop what is queued, now); say {speech_text, reason} (Reachy says
-  it with its own Matcha voice, through the same queue); paused (GPT-Live was closed until the patient speaks again);
+  Reachy says a line of its own); playing / idle when Reachy's speaker starts and stops making sound as the patient
+  hears it (with the speaker lead too: 'playing' goes when the first block with sound reaches its moment; both go
+  through an outbox the speaker never waits for, 0.18.8); speech when the robot's own voice detector hears the patient
+  begin to speak (a companion chat, below); end {reason} when the robot ends the chat itself.
+- server -> robot: ready {conversation_id, speech_text, clip} (speech_text only from the companion relay: Reachy's
+  opening, which it says itself); GPT-Live's voice; flush (drop what is queued, now); say {speech_text, reason, clip}
+  (Reachy says it itself through the same queue: from its kept copy in the live voice when `clip` {id, key} names
+  one the robot has under that key, bridge/lines.py, else with its own Matcha voice); paused (GPT-Live was closed
+  until the patient speaks again);
   not_seen (a speech signal changed nothing: the camera has not recognised the patient lately); fallback {reason,
   conversation_id}; end {reason, risk}; and, from 0.11.0, the GPT-Live agent's tool requests (the server's
   agent_bridge): camera {request_id}, answered with frame {request_id, jpeg (base64), width, height, captured_at}
@@ -27,11 +32,20 @@ the speech listener's settings) on the frames the server gets, never while Reach
 SPEECH_ECHO_GUARD_SECONDS after it, at most one per SPEECH_SIGNAL_GAP_SECONDS. Such a chat has no length limit on the robot
 (MAX_SECONDS): it lasts until the patient's goodbye or the robot's own ending (stop(), with a last line or without).
 
+A wake call's chat (robot app 0.18.6, `wake`: 小慈 woke for its name, bridge/wake.py): `ready` carries the wake_ack line
+「我在，有什麼事嗎？」 (clip {id: wake_ack, key}), and the server may start GPT-Live at once from the words said with the
+name, without any `speech`. GPT-Live's voice then waits behind that line in the same player instead of being dropped
+(held while the line is still being queued, then queued after it): never over it. A `flush` while the line is still
+being made cuts it (the server's risk path: ready, flush, say with the help line, end with risk), so no piece of it
+plays after the help line. `paused` and `not_seen` set `waiver_over` (the server's camera-first waiver of the wake call
+is over), and `quiet_since()` tells the session's false-wake rest when the chat last had sound or a voice.
+
 Ported from the TCU companion (reachy-mini-tcu, companion/audio/reachy_audio.py, base.py, protected_playback.py and
 companion/session.py): the paced playback loop with absolute deadlines, the prebuffer that waits again after an
-underrun, and the onset level 120. Not ported: its media release (it takes the daemon's camera away, CLAUDE.md), its
-24 kHz resampling (the robot and the session both run at 16 kHz), and its fades (the SDK's pipeline has no volume
-element an app can reach; a flush cuts at once).
+underrun, and the onset level 120. Not ported: its media release (it takes the daemon's camera away, CLAUDE.md) and
+its 24 kHz resampling (the robot and the session both run at 16 kHz). Its fades came in 0.18.8 with the speaker lead,
+for the cuts this app makes itself (FADE_SAMPLES); the SDK's pipeline has no volume element an app can reach, so a
+flush still cuts what the SDK already holds at once.
 """
 
 import asyncio
@@ -47,7 +61,7 @@ from pathlib import Path
 import numpy as np
 
 from medcare_reachy.bridge import __version__
-from medcare_reachy.bridge.media import resample
+from medcare_reachy.bridge.media import LIVE_PTS_RESYNC_SECONDS, read_wav, resample
 from medcare_reachy.bridge.speech import chunks
 from medcare_reachy.bridge.voice import STT_FILES, VAD_WINDOW, make_vad
 
@@ -65,25 +79,70 @@ ONSET_LEVEL = 120              # a block with a sample above this (of 32767) mak
 IDLE_QUIET_SECONDS = 0.6       # 'idle' this long after the last block with sound (TCU session.py:608)
 IDLE_QUIET_BLOCKS = round(IDLE_QUIET_SECONDS / BLOCK_SECONDS)
 # The microphone stays silent this long after Reachy's own line was pushed: about 0.22 s until the SDK has played it
-# (its pipeline and sink buffer), then voice.py's 0.35 s for the echo to die down.
+# (its pipeline and sink buffer), then voice.py's 0.35 s for the echo to die down. With the speaker lead (0.18.8)
+# "pushed" is the moment the line's last block is due, not when it went in ahead (LiveChat._in_say_tail).
 SAY_TAIL_SECONDS = 0.6
 SAY_TAIL_BLOCKS = math.ceil(SAY_TAIL_SECONDS / BLOCK_SECONDS)
 CONNECT_TIMEOUT = 5.0          # opening the WebSocket
-CLOSE_TIMEOUT = 2.0
+CLOSE_TIMEOUT = 0.3            # the last line has played: do not hold up the session for the close handshake
 READY_TIMEOUT = 15.0           # 'ready' or 'fallback' after 'start': the server's checks plus its 8 s GPT-Live start
 POLL_SECONDS = 0.1             # how often the chat looks at its time limits and its loops
 DRAIN_LIMIT_SECONDS = 30.0     # after the server's end or fallback the queue (the help line) plays, this long at most
 MAX_SECONDS = 660.0            # the server ends a chat at 600 s (LIVE_MAX_SECONDS); this only guards against it not
 MIC_IDLE_SECONDS = 0.005       # no microphone samples yet: look again after this (TCU reachy_audio.py:94)
+# The microphone's frames wait for the socket in a queue of at most this much audio (robot app 0.18.4): while the link
+# stalls (Wi-Fi), each frame heard beyond it pushes the oldest one out (frames_dropped), so a stall ends with at most
+# this much going out at once, never all that piled up. Such bursts made OpenAI refuse GPT-Live's audio on the phone
+# hotspot (input_audio_rate_limit_exceeded, 16 Nov 2026). A frame's send that blocks longer than MIC_STALL_SECONDS is a
+# stalled link (mic_stalls); the microphone is read on meanwhile.
+MIC_BACKLOG_SECONDS = 1.0
+MIC_BACKLOG_FRAMES = round(MIC_BACKLOG_SECONDS * RATE / FRAME_SAMPLES)   # 25 frames of 40 ms
+MIC_STALL_SECONDS = 0.2
 HARDWARE_STOP_SECONDS = 6.0  # the chat's end waits this long for a running emote to finish (reachy_hardware.shutdown)
 LATE_RESET_SECONDS = 0.1       # the speaker's clock this late: start afresh, never burst (TCU reachy_audio.py:125)
+# The speaker lead (robot app 0.18.8, the settings page's speaker_lead_seconds): queued sound (GPT-Live's voice once it
+# may play, Reachy's own lines) goes into the SDK's player up to this far ahead of the moment it is heard, so
+# GStreamer's own threads keep the speaker fed through a stall of the bridge's one asyncio loop (the camera stream, the
+# microphone, the voice detector, the gestures, the emotion moves, all under the GIL). Up to 0.18.7 every block went
+# in just in time, and the SDK gives a block only ~100 ms before it is due: a longer stall cut the voice (22 late
+# fills in a 289 s chat on 0.18.3, 60 in a 423 s chat on 0.18.6). Silence still goes in just in time, so a reply
+# starts as soon as before; the lead fills once there is sound to push. At most SPEAKER_LEAD_MAX_SECONDS: with the
+# block being pushed, 0.52 s, about half the 1 s each queue of the SDK's playback tee holds (the speaker's branch and
+# the head wobbler's). 0 is the speaker of 0.18.7 (an A/B by ear); the bridge passes the settings page's value.
+SPEAKER_LEAD_SECONDS = 0.3
+SPEAKER_LEAD_MAX_SECONDS = 0.5
+# Forced cuts fade (0.18.8, with a speaker lead; at lead 0 the speaker is 0.18.7's, unfaded) over FADE_SAMPLES (4 ms):
+# the block that runs GPT-Live's voice dry with nothing queued after it fades out at its end (the voice ran dry inside
+# it or at its end: GPT-Live's deltas are 1600 samples, 5 whole blocks, so an underrun mid-word ends at a block's end),
+# and sound that comes back after a forced cut fades in (after that dry block, an underrun, a flush that cut sound, or
+# a gap of the speaker's timeline). Such a block goes in only at its moment while more of the voice may still come
+# (Player.may_go_ahead), so a block pushed ahead never fades out a voice that goes on. What the SDK already holds
+# cannot be faded: its pipeline has no volume element an app can reach, so a flush's clear_player() still cuts that at
+# once.
+FADE_SAMPLES = 64
+FADE_IN = np.arange(1, FADE_SAMPLES + 1, dtype=np.float32) / (FADE_SAMPLES + 1)
+FADE_OUT = FADE_IN[::-1].copy()
+# Speaker stalls (0.18.8): a sleep or a push of the play loop that comes back more than STALL_SECONDS later than asked
+# is one. Each is counted for the chat's last line and logged ("[SPEAKER] stall ..."), at most one line per
+# STALL_LOG_SECONDS (the stalls in between are counted in the next line).
+STALL_SECONDS = 0.1
+STALL_LOG_SECONDS = 2.0
 # Companion chat (spec 4.3): at most one 'speech' to the server this often. None goes while Reachy makes sound, nor
 # within SPEECH_ECHO_GUARD_SECONDS of the last block with sound pushed to its speaker.
 SPEECH_SIGNAL_GAP_SECONDS = 1.0
 # Reachy's own sound reaches the voice detector up to about the SDK's playback delay (~0.22 s after the push, see the
 # latency notes above) + the echo's own tail (voice.MUTE_TAIL_SECONDS, 0.35 s) + the microphone delay (~0.17 s) after
-# the push of its last block with sound.
+# the push of its last block with sound (with the speaker lead, 0.18.8: after the moment that block was due,
+# LiveChat._sound_at).
 SPEECH_ECHO_GUARD_SECONDS = 0.75
+# What this app does with the server's attention gate (0.15.1), announced in `start` so the server sends `react` and
+# `footing` only to a robot that knows them (an older one would log every unknown message)
+FEATURES = ("react", "footing")
+REACTIONS = ("giggle", "bob", "perk", "sway", "soften")   # gestures.PULSES (a test keeps them equal)
+
+# A kept line in the live voice (bridge/lines.py) is queued in pieces this long, the next one once the last is
+# playing, as Matcha's chunks come: a server flush cuts the pieces queued, and the rest of the line still plays.
+CLIP_PIECE_SECONDS = 1.0
 
 # What a queued sound is: GPT-Live's voice, Reachy's own line, Reachy's own line said without moving.
 LIVE, SAY, STILL = "live", "say", "still"
@@ -128,6 +187,12 @@ def mic_pcm(samples, rate: int) -> np.ndarray:
     return to_pcm(samples)
 
 
+def clip_pcm(path: Path) -> np.ndarray:
+    """A kept line (bridge/lines.py: a 16-bit PCM WAV, any rate or channel count) as PCM16 mono at RATE."""
+    samples, rate = read_wav(Path(path))
+    return to_pcm(resample(np.asarray(samples, dtype=np.float32), int(rate), RATE))
+
+
 class Player:
     """The chat's one playback queue: GPT-Live's voice and Reachy's own lines in the order they came, handed out in
     BLOCK_SAMPLES blocks.
@@ -136,6 +201,14 @@ class Player:
     (the end of a reply), or once finish() says nothing more will come. When it runs dry and more comes within
     UNDERRUN_GAP_SECONDS, that was an underrun: it waits for the buffer again, JITTER_STEP_SECONDS longer each time, up
     to JITTER_MAX_SECONDS. Reachy's own lines are queued whole and play as soon as everything before them has.
+
+    With the speaker lead (0.18.8) a block is heard up to that long after it is handed out (block's `ahead`): GPT-Live's
+    voice runs out when the speaker has played the last of it, and more of it that comes before then plays on at once,
+    without waiting for the buffer (no gap was heard). Only whole blocks of the voice go in ahead (may_go_ahead): the
+    block that would run it dry waits for its moment while more of it may still come. With `fades` (the speaker lead;
+    none at lead 0, as up to 0.18.7) forced cuts fade over FADE_SAMPLES: the block that runs the voice dry fades out at
+    its end, and sound that comes back after it, an underrun, a flush that cut sound or a gap of the speaker (gap())
+    fades in.
     """
 
     def __init__(self):
@@ -146,16 +219,22 @@ class Player:
         self._ready = False                 # GPT-Live's voice may play without waiting
         self._complete = False              # finish(): nothing more will come
         self._arrived: float | None = None  # when the last frame of GPT-Live's voice came
-        self._dry_at: float | None = None   # when GPT-Live's voice last ran out while playing
+        self._dry_at: float | None = None   # when GPT-Live's voice last ran out while playing (heard, with the lead)
+        self._fade_in = False               # the next sound fades in: it comes back after a forced cut
+        self._sounding = False              # the last block handed out ended in sound
 
     def add_live(self, pcm: bytes, now: float) -> None:
         """A frame of GPT-Live's voice (PCM16 mono at RATE) that came at `now`; a stray last byte is dropped."""
         samples = np.frombuffer(pcm, dtype="<i2", count=len(pcm) // 2)
         if not len(samples):
             return
-        if self._dry_at is not None and now - self._dry_at <= UNDERRUN_GAP_SECONDS:
-            self.underruns += 1
-            self.target = min(JITTER_MAX_SECONDS, self.target + JITTER_STEP_SECONDS)
+        if self._dry_at is not None:
+            if now < self._dry_at:
+                self._ready = True   # it came before the speaker ran out of the voice pushed ahead: no gap, no wait
+            elif now - self._dry_at <= UNDERRUN_GAP_SECONDS:
+                self.underruns += 1
+                self.target = min(JITTER_MAX_SECONDS, self.target + JITTER_STEP_SECONDS)
+                self._fade_in = True   # it comes back mid-word after the gap
         self._dry_at = None
         self._arrived = now
         self._append(samples, LIVE)
@@ -172,22 +251,47 @@ class Player:
     def has(self, *kinds: str) -> bool:
         return any(item[2] in kinds for item in self._items)
 
+    def queued_own(self) -> int:
+        """Samples of Reachy's own lines (SAY, STILL) still queued."""
+        return sum(len(samples) - played for samples, played, kind in self._items if kind != LIVE)
+
     def flush(self) -> None:
-        """Drop everything queued; GPT-Live's voice waits for the buffer again."""
+        """Drop everything queued; GPT-Live's voice waits for the buffer again. Sound that comes next fades in when the
+        flush cut sound (the last block handed out ended in sound)."""
         self._items.clear()
         self.queued = 0
         self._ready = False
         self._dry_at = None
+        self._fade_in = self._fade_in or self._sounding
+        self._sounding = False
 
     def finish(self) -> None:
         """Nothing more will come: what is queued plays without waiting for the buffer."""
         self._complete = True
 
-    def block(self, now: float) -> tuple[np.ndarray, str | None]:
+    def gap(self) -> None:
+        """The speaker went silent where it should not have (the play loop fell behind the SDK's timeline): sound that
+        comes back fades in when it was cut off there."""
+        self._fade_in = self._fade_in or self._sounding
+
+    def may_go_ahead(self, now: float) -> bool:
+        """Whether the next block may go into the SDK's player ahead of its moment (the speaker lead) at `now`: it
+        carries queued sound (Reachy's own line at once, GPT-Live's voice once it may play), and it would not run
+        GPT-Live's voice dry while more of it may still come (at most a block of it queued, nothing after it, and
+        neither finish() nor a pause of `target` since its last frame). Such a block goes in at its moment, when the
+        next frame has usually come: pushed ahead it would be cut short (a frame that is not whole blocks) or fade
+        out (block's `fades`) where the voice goes on."""
+        if not self._items or (self._items[0][2] == LIVE and not self._may_play(now)):
+            return False
+        return not (self._items[-1][2] == LIVE and self.queued <= BLOCK_SAMPLES and not self._ended(now))
+
+    def block(self, now: float, ahead: float = 0.0, fades: bool = False) -> tuple[np.ndarray, str | None]:
         """The next BLOCK_SAMPLES samples to play (silence where nothing may play yet), and the kind of sound it starts
-        with: LIVE, SAY, STILL, or None for silence."""
+        with: LIVE, SAY, STILL, or None for silence. `ahead`: the block is heard that long after `now` (the speaker
+        lead; 0 just in time). `fades`: forced cuts fade (FADE_SAMPLES; the live chat's speaker lead, 0.18.8);
+        without, the samples are those of 0.18.7 (the speaker at lead 0, the family call)."""
         out = np.zeros(BLOCK_SAMPLES, dtype="<i2")
-        filled, kind = 0, None
+        filled, kind, last = 0, None, None
         while self._items and filled < BLOCK_SAMPLES:
             item = self._items[0]
             samples, played, item_kind = item
@@ -196,20 +300,39 @@ class Player:
             count = min(BLOCK_SAMPLES - filled, len(samples) - played)
             out[filled:filled + count] = samples[played:played + count]
             filled += count
-            kind = kind or item_kind
+            kind, last = kind or item_kind, item_kind
             self.queued -= count
             item[1] += count
             if item[1] == len(samples):
                 self._items.popleft()
                 if item_kind == LIVE and not self.has(LIVE):
-                    self._ready, self._dry_at = False, now   # GPT-Live's voice ran out
+                    self._ready, self._dry_at = False, now + ahead   # GPT-Live's voice ran out (as it is heard)
+        if filled:
+            if self._fade_in:
+                if fades:
+                    fade = min(FADE_SAMPLES, filled)
+                    out[:fade] = np.round(out[:fade] * FADE_IN[:fade])
+                self._fade_in = False
+            if last == LIVE and not self._items:
+                # GPT-Live's voice ran dry with this block, inside it or at its end, and silence follows: its end fades
+                # out, and whatever sounds next starts after that cut (also voice that comes before the speaker ran
+                # out: it plays on, and fades in after the faded end)
+                if fades:
+                    fade = min(FADE_SAMPLES, filled)
+                    out[filled - fade:filled] = np.round(out[filled - fade:filled] * FADE_OUT[-fade:])
+                self._fade_in = True
+        self._sounding = filled == BLOCK_SAMPLES
         return out, kind
+
+    def _ended(self, now: float) -> bool:
+        """Nothing more of GPT-Live's voice is expected: finish() said so, or nothing came for `target` seconds (the
+        end of a reply)."""
+        return self._complete or (self._arrived is not None and now - self._arrived >= self.target)
 
     def _may_play(self, now: float) -> bool:
         if not self._ready:
             live = sum(len(samples) - played for samples, played, kind in self._items if kind == LIVE)
-            paused = self._arrived is not None and now - self._arrived >= self.target
-            self._ready = self._complete or paused or live >= round(self.target * RATE)
+            self._ready = self._ended(now) or live >= round(self.target * RATE)
         return self._ready
 
 
@@ -302,23 +425,40 @@ class LiveChat:
     server). `last_speech_at` (on `clock`) is when that detector last heard the patient begin to speak while Reachy
     made no sound, and `last_voice_at` the last frame on which it heard the patient speaking (its speech state, not
     an onset) while Reachy made no sound; None until then. `closing` is True once the chat's ending is decided (the
-    server's end or fallback, a dropped connection, the robot's own ending) and what is queued plays out.
+    server's end or fallback, a dropped connection, the robot's own ending) and what is queued plays out. `lines` is
+    the kept copies of Reachy's own lines in the live voice (bridge/lines.py), played instead of Matcha when the
+    server's `clip` names one (_start_say); None: Matcha only. `speaker_lead`: how far ahead of the moment it is heard
+    queued sound goes into the SDK's player (SPEAKER_LEAD_SECONDS; the session sets the settings page's value, as it
+    sets `gestures`); 0, the default here, is the just-in-time speaker of 0.18.7.
     """
 
     def __init__(self, app, robot, speaker, *, connect=None, clock=time.monotonic, sleep=asyncio.sleep,
-                 run_blocking=asyncio.to_thread, gestures=True, speech_start=None, hardware=None):
+                 run_blocking=asyncio.to_thread, gestures=True, speech_start=None, hardware=None, lines=None,
+                 speaker_lead=0.0):
         self.app, self.robot, self.speaker = app, robot, speaker
+        self.speaker_lead = speaker_lead   # seconds (0 to SPEAKER_LEAD_MAX_SECONDS); read at every speaker tick
+        self.lines = lines            # bridge/lines.py LineCache: Reachy's lines in the live voice (session.py sets
+                                      # it too); None: Matcha only
         self.hardware = hardware      # reachy_hardware.ReachyMiniHardware for the server's tool requests; None: refused
         self.mood = None              # the multimodal emotion engine (session.py sets it), for the emotion request
         self._requests: set[asyncio.Task] = set()   # the tool requests being answered
         self._connect = connect or connect_websocket
         self.clock, self._sleep, self._run_blocking = clock, sleep, run_blocking
         self.gestures = gestures
+        self.petting = None
+        self._petting_echo = None
+        self.petting_allowed = lambda: False   # session supplies its current microphone/stop permissions
         self.speech_start = speech_start
         self.player = Player()
         self.conversation_id: str | None = None
         self.frames_sent = 0          # microphone frames sent
+        self.frames_dropped = 0       # microphone frames never sent: pushed out of the full queue (MIC_BACKLOG_FRAMES)
+        self.mic_stalls = 0           # microphone frame sends that blocked longer than MIC_STALL_SECONDS
+        self._mic_frames: deque = deque()   # microphone frames heard (_mic_loop), waiting for the socket (_mic_send)
+        self._mic_queued = asyncio.Event()  # set when frames were queued
+        self._mic_closed = False      # _mic_send found the connection closed: nothing more is read for it
         self.dropped_audio = 0        # frames of GPT-Live's voice that came while Reachy said its own line
+        self.last_reply_at: float | None = None   # incoming GPT-Live audio, not the patient's VAD
         self.last_speech_at: float | None = None
         self.last_voice_at: float | None = None
         self.closing = False
@@ -328,33 +468,84 @@ class LiveChat:
         self._companion = False       # the server's 'ready' carried Reachy's opening: the companion relay
         self._stop_reason: str | None = None
         self._last_line: str | None = None   # stop(say=...): Reachy's last line
+        self._last_clip: str | None = None   # stop(clip=...): the kept copy of that line, if the cache has one
+        self._finish_reply_until = 0.0
+        self._finish_reply = False    # chat-to-medicine handoff drains the reply without adding a closing line
         self._last_line_queued = False       # ... queued when the chat ended: the final drain plays it out
         self._workers: list[asyncio.Task] = []
+        self._speaker_task: asyncio.Task | None = None   # the play loop (one of _workers): the final drain watches it
         self._says: set[asyncio.Task] = set()
         self._saying = 0              # Reachy's own lines still being synthesised
         self._say_tail = 0            # blocks the microphone still stays silent after Reachy's own line
-        self._sound_at: float | None = None    # when the last block with sound went to the speaker
+        # ... and, when its last block went in ahead (the speaker lead), until SAY_TAIL_SECONDS after this (clock)
+        self._say_heard_at: float | None = None
+        # When the last block with sound is heard (clock): when it went to the speaker, plus the speaker lead it went in
+        # with (0.18.8; at once when just in time); the echo guard, the idle moves and the false-wake rest count from it
+        self._sound_at: float | None = None
+        self._sound_ahead = False     # ... that block went in ahead of its moment: 'idle' also waits for its moment
+        self._audio_heard_at: float | None = None   # when the last block of queued sound is heard (the final drain)
         self._signal_at: float | None = None   # when the last 'speech' went to the server
-        self._playing = False         # 'playing' was reported, 'idle' not yet
+        self._playing = False         # Reachy makes sound: from its first block with sound until 'idle'
+        # 'playing' goes when that first block is heard (0.18.8: it may go in ahead), with the speaking gesture; None
+        # once reported. Its kind (SAY, STILL, LIVE) decides that gesture.
+        self._playing_at: float | None = None
+        self._playing_kind: str | None = None
         self._quiet = 0               # blocks without sound since the last one with sound
         self.late_fills = 0           # times the speaker's clock fell LATE_RESET_SECONDS behind and silence filled the gap
+        # The play loop's 'playing' / 'idle' wait here for their own sender (_report_loop, 0.18.8): a send that waits for
+        # the socket (websockets awaits its drain above 32 KB unsent) never holds the speaker up
+        self._outbox: deque = deque()
+        self._outbox_ready = asyncio.Event()
+        self._cleared = False         # a flush emptied the SDK's player: its timeline starts afresh at the next push
+        # Speaker stalls (0.18.8, _note_tick): how many, how many while Reachy made sound, the latest the loop came back
+        # while it made sound (seconds), and the rate limit of their log lines
+        self.stalls = 0
+        self.speech_stalls = 0
+        self.max_late_speaking = 0.0
+        self._stall_logged_at: float | None = None
+        self._stalls_unlogged = 0
+        self._speaker_started: float | None = None   # when the play loop started (clock): the stall lines count from it
         self._expressed = False       # the server set a posture (`express`): lifted when the chat ends
+        self._footed = False          # the server's bystander posture (`footing`) is on: lifted when the chat ends
+        self._footing_side: int | None = None   # ... the side it turns the head to (-1, 1; 0 no turn), None when off
+        self._help_asked = False      # the server asked for the help line (a risk): the chat ends after it
         self._gesture_mode: str | None = None
         self._speaker_lock = asyncio.Lock()   # a flush never lands between taking a block and pushing it
+        # The wake call (0.18.6; session.py sets `wake` for a task with wake: true)
+        self.wake = False
+        self.wake_ack = None          # optional clip fetch; only the opening waits for a cache miss
+        self.wake_move = None         # session-owned wake; only playback and motion wait, never microphone capture
+        self._wake_backlog = False    # preserve the startup backlog until the socket has sent it all
+        self.wake_audio = []          # sole listener handover, followed by chunks captured before ready
+        self.motion_ready = lambda: True
+        self.start_speech_wobble = None   # session callbacks, independent of the gestures switch
+        self.stop_speech_wobble = None
+        self._wake_ack_pending = False
+        self.ready_at: float | None = None    # when 'ready' came (clock)
+        self.waiver_over = False      # the server paused the chat or answered not_seen: its camera-first waiver is over
+        self._wake_opening: asyncio.Task | None = None   # the wake_ack line being said: GPT-Live's voice waits behind it
+        self._held_live: list = []    # (pcm, when it came): GPT-Live's voice while that line is still being queued
 
-    def stop(self, reason: str, say: str | None = None) -> None:
+    def stop(self, reason: str, say: str | None = None, clip: str | None = None,
+             finish_reply: bool = False) -> None:
         """End the chat now: run() tells the server `end {reason}` and returns an "ended" outcome. Call it on the
         chat's event loop (the bridge's stop paths run there); only the first call counts.
 
-        Without `say`, what is queued is dropped at once. With `say` (Reachy's last line, in the voice's Simplified
+        Without `say`, what is queued is dropped at once, unless `finish_reply` is set (29 Nov 2026: the
+        medicine handoff keeps the current reply, without adding MEDICINE_LINE). From the 30 Nov review it also
+        receives trailing reply chunks until playback is quiet, bounded by DRAIN_LIMIT_SECONDS, before sending
+        end. With `say` (Reachy's last line, in the voice's Simplified
         characters), what is queued still plays (Reachy finishes its sentence), then Reachy says the line through the
         same queue; `end` goes to the server at once, so GPT-Live says nothing more, and run() returns once the line
-        has played (DRAIN_LIMIT_SECONDS at most). Once `closing` is set (the server ended the chat or fell back: its
-        final drain plays its help line) the session asks for no companion ending (medicine, rest, a lost voice
-        detector or camera); a stop that still comes then (stop_all, the app shutting down) cuts that drain, with or
-        without a line, and its line is not said."""
+        has played (DRAIN_LIMIT_SECONDS at most). `clip` names the line's kept copy in the live voice ("rest",
+        "medicine"; bridge/lines.py): it plays instead of Matcha when the cache has one. Once `closing` is set (the
+        server ended the chat or fell back: its final drain plays its help line) the session asks for no companion
+        ending (medicine, rest, a lost voice detector or camera); a stop that still comes then (stop_all, the app
+        shutting down) cuts that drain, with or without a line, and its line is not said."""
         if self._stop_reason is None:
-            self._stop_reason, self._last_line = reason, say
+            self._finish_reply = finish_reply and not self.closing
+            self._finish_reply_until = self.clock() + DRAIN_LIMIT_SECONDS
+            self._stop_reason, self._last_line, self._last_clip = reason, say, clip
             self._inbox.put_nowait(_STOP)
 
     async def run(self, task_id: str, language: str) -> LiveOutcome:
@@ -368,7 +559,10 @@ class LiveChat:
         if not started:
             log.warning("live chat: no speaker now; Reachy uses the text chat")
             return LiveOutcome("fallback", NO_AUDIO, None)
+        ended: LiveOutcome | None = None   # how the chat ended; None in the finally: it was cut (cancelled)
         try:
+            if self.wake:
+                self._workers.append(asyncio.create_task(self._mic_loop(), name="wake-microphone"))
             try:
                 self._socket = await asyncio.wait_for(self._connect(self.app.live_url(), self.app.auth_header()),
                                                       CONNECT_TIMEOUT + 1)
@@ -376,10 +570,21 @@ class LiveChat:
                 log.warning("live chat: no connection to the server (%r); Reachy uses the text chat", exc)
                 return LiveOutcome("fallback", CONNECT_FAILED, None)
             await self._send({"type": "start", "task_id": task_id, "language": language, "rate": RATE,
-                              "bridge_version": __version__})
-            self._workers = [asyncio.create_task(self._read(), name="live-read"),
-                             asyncio.create_task(self._mic_loop(), name="live-microphone"),
-                             asyncio.create_task(self._play_loop(), name="live-speaker")]
+                              "bridge_version": __version__, "features": list(FEATURES)})
+            self._speaker_task = asyncio.create_task(self._play_loop(), name="live-speaker")
+            reaction = getattr(self.robot, "petting_chat", None)
+            if callable(reaction):
+                from medcare_reachy.bridge.petting import PettingReaction, SpeakerEchoFilter
+                self._petting_echo = SpeakerEchoFilter()
+                self.petting = PettingReaction(self.robot, lambda: (
+                    self._ready and self.gestures and not self.closing and self._stop_reason is None
+                    and self.petting_allowed()), react=reaction)
+                log.info("[PET] chat rubbing detector enabled; VAD speech guard, local speaker echo filter")
+            microphone = [] if self.wake else [asyncio.create_task(self._mic_loop(), name="live-microphone")]
+            self._workers += [asyncio.create_task(self._read(), name="live-read"), *microphone,
+                             asyncio.create_task(self._mic_send(), name="live-microphone-send"),
+                             asyncio.create_task(self._report_loop(), name="live-reports"),
+                             self._speaker_task]
             outcome, drain = await self._converse()
             self.closing = True
             if drain:
@@ -389,15 +594,27 @@ class LiveChat:
                 # end keeps its flag
                 outcome = LiveOutcome("ended", self._stop_reason, self.conversation_id,
                                       outcome.kind == "ended" and outcome.risk)
-            log.info("live chat %s: %s (%s); %d microphone frames sent, %d underruns, buffer %.1f s, %d late fills",
-                     self.conversation_id, outcome.kind, outcome.reason, self.frames_sent, self.player.underruns,
-                     self.player.target, self.late_fills)
+            ended = outcome
             return outcome
         finally:
+            if self.stop_speech_wobble is not None:
+                await self.stop_speech_wobble(ended.reason if ended is not None else "live chat stopped")
+            if self.petting is not None:
+                await self.petting.close()
+            if self._speaker_task is not None:   # the chat got as far as its loops: its last line, however it ended
+                self._log_summary(ended)
             tasks = [*self._workers, *self._says, *self._requests]
             for task in tasks:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
+            if self._unheard_audio():
+                # Cut (cancelled, or a stop() that cut the final drain) with sound still pushed ahead into the SDK's
+                # player (the speaker lead): it is dropped at once, as a flush drops it. Never after a drain that played
+                # out: that waited until the last sound was heard
+                try:
+                    await self._run_blocking(self.robot.clear_live_audio)
+                except Exception:
+                    log.exception("live chat %s: clearing the speaker failed", self.conversation_id)
             if self._socket is not None:
                 await self._socket.close()
             if self.hardware is not None:
@@ -412,11 +629,32 @@ class LiveChat:
                     self.robot.express(None)   # the chat's posture ends with it
                 except Exception:
                     log.exception("live chat: the posture could not be lifted")
+            if self._footed:
+                try:
+                    self.robot.footing(None)   # and so does the bystander posture
+                except Exception:
+                    log.exception("live chat: the bystander posture could not be lifted")
             self._set_gesture(None)
             try:
                 await self._run_blocking(self.robot.stop_live_audio)
             except Exception:
                 log.exception("live chat: the speaker did not stop cleanly")
+
+    def _log_summary(self, outcome: LiveOutcome | None) -> None:
+        """The chat's last line: how it ended (None: cut, run() was cancelled: the session's stop_all, the app shutting
+        down, a withdrawn microphone, its own time limits), the microphone frames sent, dropped and expected, the
+        player's underruns and buffer, and the speaker's late fills and stalls (0.18.8), so an A/B by ear has numbers
+        for every chat."""
+        kind, reason = ("cut", "cancelled") if outcome is None else (outcome.kind, outcome.reason)
+        # The microphone frames the clock expected from 'ready' on (one per FRAME_SAMPLES), against those sent: far
+        # fewer means the microphone's loop starved too
+        expected = 0 if self.ready_at is None else int((self.clock() - self.ready_at) * RATE / FRAME_SAMPLES)
+        log.info("live chat %s: %s (%s); %d microphone frames sent, %d dropped (%d stalled sends) of %d expected, "
+                 "%d underruns, buffer %.1f s, %d late fills; speaker lead %d ms, %d stalls (%d while Reachy made "
+                 "sound, at most %d ms late while it did)", self.conversation_id, kind, reason, self.frames_sent,
+                 self.frames_dropped, self.mic_stalls, expected, self.player.underruns, self.player.target,
+                 self.late_fills, round(self.speaker_lead * 1000), self.stalls, self.speech_stalls,
+                 round(self.max_late_speaking * 1000))
 
     # ── the server's messages ────────────────────────────────────────────
     async def _converse(self) -> tuple[LiveOutcome, bool]:
@@ -426,12 +664,12 @@ class LiveChat:
             ending = self._robot_ending(started)
             if ending is not None:
                 if self._stop_reason is not None and self._last_line is not None:
-                    self._start_say(self._last_line, self._stop_reason)   # after what is queued
+                    self._start_say(self._last_line, self._stop_reason, self._last_clip)   # after what is queued
                     self._last_line_queued = True
-                else:
+                elif not self._finish_reply:
                     await self._flush(report=False)
                 await self._send({"type": "end", "reason": ending.reason})
-                return ending, self._last_line_queued
+                return ending, self._last_line_queued or self._finish_reply
             try:
                 message = await asyncio.wait_for(self._inbox.get(), POLL_SECONDS)
             except asyncio.TimeoutError:
@@ -453,6 +691,12 @@ class LiveChat:
         """Whether the robot ends the chat itself now: stop(), a failed audio or socket loop, no answer to 'start', or
         MAX_SECONDS (not in a companion chat: it lasts until the patient's goodbye or the robot's own ending)."""
         if self._stop_reason is not None:
+            # The medicine wait cap asks for an end, but an in-flight confirmation may still have chunks on
+            # the wire. Keep receiving its tail within the existing drain bound before sending end; sending
+            # end first can stop the server halfway through that sentence (30 Nov 2026, finding 24).
+            if (self._finish_reply and self._last_line is None and self.clock() < self._finish_reply_until
+                    and not self.reply_quiet()):
+                return None
             return LiveOutcome("ended", self._stop_reason, self.conversation_id)
         for task in self._workers:
             if task.done() and not task.cancelled() and task.exception() is not None:
@@ -476,35 +720,54 @@ class LiveChat:
             conversation_id = message.get("conversation_id")
             self.conversation_id = None if conversation_id is None else str(conversation_id)
             self._ready = True
+            self.ready_at = self.clock()
+            if self.wake_move is not None:
+                self.wake_move.ready_at = self.wake_move.clock()
             log.info("live chat %s: ready", self.conversation_id)
             opening = message.get("speech_text")
             if isinstance(opening, str) and opening.strip():
                 # The companion relay: Reachy greets in its own voice first; GPT-Live starts when the patient answers
                 self._companion = True
-                self._start_say(opening, "opening")
+                clip = message.get("clip")
+                self._wake_ack_pending = self.wake
+                said = self._start_say(opening, "opening", clip if isinstance(clip, dict) else None)
+                if self.wake and said is not None:
+                    # A wake call's wake_ack: GPT-Live may start at once from the words said with the name, and its
+                    # voice waits behind this line (_audio)
+                    self._wake_opening = said
+                    said.add_done_callback(lambda _task: self._release_held())
         elif kind == "flush":
+            self._drop_wake_opening()   # the server's risk path right after ready: no wake_ack after the help line
             await self._flush()
         elif kind == "say":
-            self._start_say(message.get("speech_text"), message.get("reason"))
+            clip = message.get("clip")
+            self._start_say(message.get("speech_text"), message.get("reason"),
+                            clip if isinstance(clip, dict) else None)
         elif kind == "paused":
             # GPT-Live was closed until the patient speaks again. What it said still plays out; Reachy's "speak"
             # gesture ends with its sound, as after every reply (_after_block), so it holds still and listens.
             log.info("live chat %s: paused until the patient speaks again", self.conversation_id)
+            self.waiver_over = True   # a wake chat's first pause ends the server's camera-first waiver
         elif kind == "not_seen":
             log.info("live chat %s: the patient's voice did not restart GPT-Live: not seen by the camera lately",
                      self.conversation_id)
+            self.waiver_over = True   # camera first applies again (the server sends none while it waives it)
         elif kind == "camera":
             self._start_request(self._camera_request(message))
         elif kind == "emote":
-            self._start_request(self._emote_request(message))
+            self._start_request(self._emote_request(message), motion=True)
         elif kind == "emotion":
             self._start_request(self._emotion_request(message))
         elif kind == "dance":
-            self._start_request(self._dance_request(message))
+            self._start_request(self._dance_request(message), motion=True)
         elif kind == "stop_dance":
             self._start_request(self._stop_dance_request(message))
         elif kind == "express":
-            self._start_request(self._express_request(message))
+            self._start_request(self._express_request(message), motion=True)
+        elif kind == "react":
+            self._react(message)
+        elif kind == "footing":
+            self._set_footing(message)
         elif kind == "fallback":
             conversation_id = message.get("conversation_id") or self.conversation_id   # never lose the stored turns
             return LiveOutcome("fallback", str(message.get("reason") or "fallback"),
@@ -517,10 +780,23 @@ class LiveChat:
         return None
 
     # ── the GPT-Live agent's tool requests (reachy_hardware) ─────────────
-    def _start_request(self, coroutine) -> None:
-        task = asyncio.create_task(coroutine, name="live-tool-request")
+    def _start_request(self, coroutine, motion=False) -> None:
+        async def placed():
+            try:
+                if motion and self.wake_move is not None:
+                    try:
+                        await self.wake_move.wait()
+                    except Exception:
+                        return   # the session owns the failed wake; never try another motion
+                    while not self.motion_ready():
+                        await self._sleep(0.01)
+                await coroutine
+            finally:
+                coroutine.close()
+        task = asyncio.create_task(placed(), name="live-tool-request")
         self._requests.add(task)
         task.add_done_callback(self._requests.discard)
+        task.add_done_callback(lambda _task: coroutine.close())
 
     async def _camera_request(self, message: dict) -> None:
         """A fresh frame for the server's camera tool, as a JPEG in base64 (the camera worker, then encode)."""
@@ -606,6 +882,34 @@ class LiveChat:
         if message.get("request_id") is not None:
             await self._send(answer)
 
+    def _react(self, message: dict) -> None:
+        """The server's attention gate heard side talk worth a little reaction (laughter, happy talk; `soften` for sad
+        talk): one short silent movement (gestures.pulse). Never while Reachy is speaking or just spoke, and nothing
+        with the check-in gestures switch off."""
+        variant = message.get("variant")
+        if not self.gestures or variant not in REACTIONS or not self._hearing():
+            return
+        log.info("[REACT] %s (%s)", variant, message.get("kind") or "side talk")
+        try:
+            self.robot.react(variant)
+        except Exception as error:   # a little reaction is never worth breaking the chat over
+            log.warning("live chat %s: the reaction failed (%s)", self.conversation_id, type(error).__name__)
+
+    def _set_footing(self, message: dict) -> None:
+        """The server's attention gate: people talk to each other ("side": the bystander posture, the head turned a
+        little toward `side`) or to 小慈 again (anything else lifts it). Nothing with the check-in gestures switch
+        off."""
+        if not self.gestures:
+            return
+        side = message.get("side") if message.get("state") == "side" else None
+        if side is not None and side not in (-1, 0, 1):
+            side = 0
+        try:
+            self.robot.footing(side)
+            self._footed, self._footing_side = side is not None, side
+        except Exception as error:
+            log.warning("live chat %s: the bystander posture failed (%s)", self.conversation_id, type(error).__name__)
+
     async def _stop_dance_request(self, message: dict) -> None:
         """Stop the dance playing now (or queued) for the server's stop_dance tool."""
         log.info("[TOOL] stop_dance called")
@@ -637,10 +941,38 @@ class LiveChat:
         await self._send(answer)
 
     def _audio(self, pcm: bytes) -> None:
+        if pcm and not self._say_active():
+            self.last_reply_at = self.clock()
+        if self._wake_opening is not None:
+            # A wake call's wake_ack: GPT-Live's voice waits behind it, never over it. Held while the line is still
+            # being queued (its pieces come one by one), then queued after it; once it has played, as below.
+            if not self._wake_opening.done():
+                self._held_live.append((pcm, self.clock()))
+                return
+            if self._held_live or self._saying or self.player.has(SAY, STILL):
+                self._release_held()
+                self.player.add_live(pcm, self.clock())
+                return
+            self._wake_opening = None
         if self._say_active():
             self.dropped_audio += 1   # GPT-Live's voice never follows or interrupts Reachy's own line
             return
         self.player.add_live(pcm, self.clock())
+
+    def _release_held(self) -> None:
+        """The wake_ack line is queued whole (or failed): GPT-Live's voice that came meanwhile goes behind it, in the
+        order it came."""
+        held, self._held_live = self._held_live, []
+        for pcm, at in held:
+            self.player.add_live(pcm, at)
+
+    def _drop_wake_opening(self) -> None:
+        """A flush: the wake_ack line still being made is cut, and GPT-Live's voice held behind it is dropped."""
+        said, self._wake_opening = self._wake_opening, None
+        self._held_live = []
+        self._wake_ack_pending = False
+        if said is not None and not said.done():
+            said.cancel()
 
     async def _read(self) -> None:
         while True:
@@ -652,20 +984,117 @@ class LiveChat:
     async def _send(self, message: dict) -> bool:
         return await self._socket.send(json.dumps(message))
 
+    def _report(self, message: dict) -> None:
+        """'playing' / 'idle' to the server through the outbox (0.18.8), in the order they happen, never waited for:
+        the play loop and a flush only queue them."""
+        self._outbox.append(message)
+        self._outbox_ready.set()
+
+    async def _report_loop(self) -> None:
+        """The outbox's own sender: each report in turn, as soon as the socket takes it (a closed one drops it)."""
+        while True:
+            if not self._outbox:
+                self._outbox_ready.clear()
+                await self._outbox_ready.wait()
+                continue
+            await self._send(self._outbox.popleft())
+
     # ── Reachy's own lines ───────────────────────────────────────────────
-    def _start_say(self, text, reason) -> None:
+    def _start_say(self, text, reason, clip=None) -> asyncio.Task | None:
+        """Reachy's own line: from its kept copy in the live voice when `clip` names one the cache has (the server's
+        `clip` {id, key}: only under that key; a bare id: any key, and a bare id comes only from stop(), since the
+        ready and say handlers pass the server's field on only as a dict), else synthesised by Matcha one chunk at a
+        time. The copy plays even when Matcha is off; without a copy and without Matcha the line is lost."""
+        if self.wake_move is not None and (not self.wake_move.task.done() or (
+                reason == "opening" and self.wake_ack is not None and not self.wake_ack.done())):
+            async def after_wake():
+                try:
+                    await self.wake_move.wait()
+                    if reason == "opening" and self.wake_ack is not None:
+                        await asyncio.shield(self.wake_ack)
+                except Exception:
+                    return   # the speaker loop and session report this same failed wake; no line follows it
+                said = self._start_say(text, reason, clip)
+                if said is not None:
+                    await said
+            task = asyncio.create_task(after_wake(), name="wake-say")
+            self._says.add(task)
+            task.add_done_callback(self._says.discard)
+            return task   # not _saying: the patient is still heard while the head rises
+        if self.wake_move is not None:
+            self.wake_move.task.result()   # failed wake: no acknowledgement, no retry
+        path = self._kept_clip(clip)
         pieces = chunks(text if isinstance(text, str) else None)
-        if not pieces or self.speaker is None or not self.speaker.available:
+        if path is None and (not pieces or self.speaker is None or not self.speaker.available):
             log.warning("live chat %s: Reachy cannot say its %s line (no voice or no text)",
                         self.conversation_id, reason)
-            return
+            return None
         self._saying += 1
-        task = asyncio.create_task(self._say(pieces, still=reason == "risk"), name="live-say")
+        still = reason == "risk"
+        self._help_asked = self._help_asked or still
+        say = self._say(pieces, still) if path is None else self._say_clip(path, pieces, still)
+        task = asyncio.create_task(say, name="live-say")
         self._says.add(task)
         task.add_done_callback(self._says.discard)
+        task.add_done_callback(self._said)   # also for a task cancelled before its first step (a flush right after ready)
+        return task
+
+    def _said(self, _task: asyncio.Task) -> None:
+        """The line's _saying window ends with its task, however that ends: the coroutine's own finally never runs
+        when a flush cancels the task before its first step (ready and flush handled in one go on Python 3.12)."""
+        self._saying -= 1
+
+    def _kept_clip(self, clip) -> Path | None:
+        """The kept copy `clip` names, when the cache has it: the server's {"id", "key"} only under that key; a bare
+        id under any key (a bare id comes only from stop(): the server's field must be a dict, and the ready and say
+        handlers pass nothing else on). None otherwise, and the cache fetches the copy for next time."""
+        if self.lines is None:
+            return None
+        if isinstance(clip, str):
+            line_id, key = clip, None
+        elif isinstance(clip, dict):
+            line_id, key = clip.get("id"), clip.get("key")
+            if not isinstance(key, str) or not key:
+                return None
+        else:
+            return None
+        if not isinstance(line_id, str) or not line_id:
+            return None
+        try:
+            path = self.lines.kept(line_id, key)
+        except Exception as error:   # the cache never raises (bridge/lines.py); if it ever does, the line is not lost
+            log.warning("live chat %s: the kept %s line could not be looked up (%s); Reachy says it itself",
+                        self.conversation_id, line_id, type(error).__name__)
+            return None
+        if path is None:
+            self.lines.refresh([line_id])
+        return path
+
+    async def _say_clip(self, path: Path, pieces: list[str], still: bool) -> None:
+        """The kept copy, read off the loop and queued in CLIP_PIECE_SECONDS pieces, the next one once the last is
+        playing (as Matcha's chunks come, so a server flush behaves the same). A copy that cannot be read is logged
+        once, and Matcha says the line instead (`pieces`) when it is on; when it is off the line is lost, as it is
+        today without a voice (one WARNING, never _say's traceback). However it ends (cancelled too: a flush cuts a wake
+        call's wake_ack, 0.18.6), the line's _saying window ends once, in the task's done-callback (_said)."""
+        try:
+            pcm = await self._run_blocking(clip_pcm, path)
+        except Exception as error:
+            matcha = self.speaker is not None and self.speaker.available
+            log.warning("live chat %s: the kept %s line could not be read (%s); %s", self.conversation_id,
+                        Path(path).stem, type(error).__name__,
+                        "Reachy says it itself" if matcha else "Matcha is off, so the line is lost")
+            if matcha:
+                await self._say(pieces, still)
+            return
+        step = round(CLIP_PIECE_SECONDS * RATE)
+        for start in range(0, len(pcm), step):
+            while self.player.queued_own() >= step:
+                await self._sleep(BLOCK_SECONDS)
+            self.player.add_say(pcm[start:start + step], still)
 
     async def _say(self, pieces: list[str], still: bool) -> None:
-        """Synthesise one chunk at a time and queue each as it is ready, so the first sound waits for one chunk."""
+        """Synthesise one chunk at a time and queue each as it is ready, so the first sound waits for one chunk. The
+        line's _saying window ends in its task's done-callback (_said)."""
         try:
             for piece in pieces:
                 voiced = await self._run_blocking(self.speaker.synth, piece)
@@ -675,21 +1104,49 @@ class LiveChat:
                                         still)
         except Exception:
             log.exception("live chat %s: Reachy's own line could not be synthesised", self.conversation_id)
-        finally:
-            self._saying -= 1
 
     def _say_active(self) -> bool:
         return self._saying > 0 or self.player.has(SAY, STILL)
 
     # ── microphone and speaker ───────────────────────────────────────────
     async def _mic_loop(self) -> None:
-        """The microphone to the server in FRAME_SAMPLES frames, from 'ready' on (nothing would hear them before), and
+        """The microphone in FRAME_SAMPLES frames for the server, from 'ready' on (nothing would hear them before), and
         silence instead while Reachy says its own line. The microphone's own pace paces the stream, which GPT-Live
-        needs: no input audio, no output (spike robot-audio.md section 4). Each frame sent also goes to the voice
-        detector (_listen)."""
+        needs: no input audio, no output (spike robot-audio.md section 4). The frames wait for _mic_send in a queue
+        this loop never waits on (robot app 0.18.4): while the link stalls it goes on reading, at most
+        MIC_BACKLOG_FRAMES wait, and each frame heard beyond them pushes the oldest one out (frames_dropped), so after
+        a stall the newest second goes out, never the whole backlog at once. A wake is the exception during startup:
+        preserve the listener handover and everything before ready, then drain it without the one-second trim. The
+        wake acknowledgement has not played yet, so those earlier words are never its echo."""
         pending = np.zeros(0, dtype="<i2")
-        while True:
-            chunk = await self._run_blocking(self.robot.get_audio)
+        startup = self.wake
+        saved_samples = 0
+        while not self._mic_closed:
+            read = asyncio.create_task(self._run_blocking(self.robot.get_audio))
+            try:
+                chunk = await asyncio.shield(read)
+            except asyncio.CancelledError:
+                # The worker may still be inside the SDK. Drain it before DoneListener resumes its one reader.
+                await asyncio.gather(read, return_exceptions=True)
+                raise
+            if startup:
+                if chunk is not None:
+                    self.wake_audio.append(chunk)
+                if not self._ready:
+                    await self._sleep(MIC_IDLE_SECONDS)
+                    continue
+                if self.wake_audio:
+                    pending = np.concatenate([pending, *(mic_pcm(*part) for part in self.wake_audio)])
+                self.wake_audio = []
+                saved_samples = len(pending)
+                self._wake_backlog = bool(saved_samples)
+                startup = False
+                chunk = None
+                while len(pending) >= FRAME_SAMPLES:
+                    frame, pending = pending[:FRAME_SAMPLES], pending[FRAME_SAMPLES:]
+                    self._mic_frames.append(frame)   # captured before ready: never mute it as the opening's echo
+                    saved_samples -= FRAME_SAMPLES
+                self._mic_queued.set()
             if chunk is None:
                 await self._sleep(MIC_IDLE_SECONDS)
                 continue
@@ -697,13 +1154,50 @@ class LiveChat:
                 pending = np.concatenate([pending, mic_pcm(*chunk)])
                 while len(pending) >= FRAME_SAMPLES:
                     frame, pending = pending[:FRAME_SAMPLES], pending[FRAME_SAMPLES:]
-                    if self._say_active() or self._say_tail:
+                    if saved_samples <= 0 and (self._say_active() or self._in_say_tail()):
                         frame = np.zeros(FRAME_SAMPLES, dtype="<i2")
-                    if not await self._socket.send(frame.tobytes()):
-                        return   # the connection closed: _converse ends the chat
-                    self.frames_sent += 1
-                    await self._listen(frame)
+                    saved_samples = max(0, saved_samples - FRAME_SAMPLES)
+                    if not self._wake_backlog and len(self._mic_frames) >= MIC_BACKLOG_FRAMES:
+                        self._mic_frames.popleft()
+                        self.frames_dropped += 1
+                    self._mic_frames.append(frame)
+                self._mic_queued.set()
             await self._sleep(0)
+
+    def _petting_frame(self, frame):
+        """Use the just-updated chat VAD before the acoustic heuristic; no second model or microphone reader.
+        A missing/failed VAD cannot distinguish speech from rubbing, so petting stays quiet in that case.
+        """
+        if self.petting is None:
+            return
+        try:
+            samples = frame.astype(np.float32) / 32768
+            if self._petting_echo is not None:
+                samples = self._petting_echo.clean(samples)
+            self.petting.feed(samples, speech=(self.speech_start is None or self.speech_start.speaking))
+        except Exception:
+            log.exception("[PET] chat detector failed; conversation continues")
+
+    async def _mic_send(self) -> None:
+        """The queued microphone frames to the server, oldest first, each also to the voice detector (_listen). A send
+        that blocks longer than MIC_STALL_SECONDS is a stalled link (mic_stalls); _mic_loop reads on meanwhile. Ends
+        when the connection closed (_converse ends the chat), and the microphone is no longer read for it."""
+        while True:
+            if not self._mic_frames:
+                self._mic_queued.clear()
+                await self._mic_queued.wait()
+                continue
+            frame = self._mic_frames.popleft()
+            asked = self.clock()
+            if not await self._socket.send(frame.tobytes()):
+                self._mic_closed = True
+                return
+            if self.clock() - asked > MIC_STALL_SECONDS:
+                self.mic_stalls += 1
+            self.frames_sent += 1
+            if not self._mic_frames:
+                self._wake_backlog = False
+            await self._listen(frame)
 
     async def _listen(self, frame: np.ndarray) -> None:
         """A companion chat's voice detector on one frame the server got (spec 4.3): `speech` to the server when the
@@ -717,7 +1211,9 @@ class LiveChat:
             log.warning("live chat %s: the voice detector failed (%s); no more speech signals in this chat",
                         self.conversation_id, type(error).__name__)
             self.speech_start = None
+            self._petting_frame(frame)
             return
+        self._petting_frame(frame)
         if not self._hearing():
             return
         now = self.clock()
@@ -733,27 +1229,127 @@ class LiveChat:
 
     def _hearing(self) -> bool:
         """Whether a voice the microphone hears now is the patient's: Reachy says no line of its own (the microphone
-        sends silence then, and SAY_TAIL_BLOCKS after it), and no block with sound went to its speaker within
-        SPEECH_ECHO_GUARD_SECONDS (its echo)."""
-        if self._say_active() or self._say_tail:
+        sends silence then, and SAY_TAIL_BLOCKS after it), and no block with sound was heard from its speaker within
+        SPEECH_ECHO_GUARD_SECONDS (its echo; _sound_at moves with the speaker lead)."""
+        if self._say_active() or self._in_say_tail():
             return False
         return self._sound_at is None or self.clock() - self._sound_at >= SPEECH_ECHO_GUARD_SECONDS
 
+    def _in_say_tail(self) -> bool:
+        """The microphone still stays silent after Reachy's own line: SAY_TAIL_BLOCKS blocks to the speaker after its
+        last block, and, when that block went in ahead (the speaker lead, 0.18.8), until SAY_TAIL_SECONDS after it is
+        heard, since the blocks pushed ahead of it then no longer count that time."""
+        if self._say_tail:
+            return True
+        return self._say_heard_at is not None and self.clock() < self._say_heard_at + SAY_TAIL_SECONDS
+
+    def _unheard_audio(self) -> bool:
+        """Queued sound went into the SDK's player ahead of its moment (the speaker lead) and is not heard yet; never
+        just in time."""
+        return self._audio_heard_at is not None and self.clock() < self._audio_heard_at
+
+    @property
+    def footed(self) -> bool:
+        """The bystander posture is on (the server's `footing`: people talk to each other, the head turns a little
+        toward them; or, side 0, the lone patient looks away or is out of view); no idle movement meanwhile."""
+        return self._footed
+
+    @property
+    def footing_side(self) -> int | None:
+        """The side the bystander posture turns the head to: -1 or 1, 0 for a posture that turns nothing, None while
+        it is off. The chat's face following holds only while it turns the head (session.py; from robot app 0.18.8,
+        the user's decision of 17 Nov 2026: up to 0.18.7 it held for side 0 too, so the lone patient turning their
+        head away stopped the following)."""
+        return self._footing_side
+
+    @property
+    def help_line(self) -> bool:
+        """Reachy's help line (said still, after a risk) was asked for or is queued; the chat's face following holds
+        meanwhile (session.py, 0.18.5), and the chat ends after it."""
+        return self._help_asked or self.player.has(STILL)
+
+    def quiet_since(self) -> float | None:
+        """For a wake call's false-wake rest (session.py, 0.18.6): when the chat last had sound or a voice (the latest
+        of 'ready', Reachy's last block with sound and the patient's voice), or None while there is no quiet to count:
+        not ready, the ending decided, Reachy making, holding or having queued sound, or the patient speaking now."""
+        if not self._ready or self.closing or self._stop_reason is not None:
+            return None
+        if self._playing or self._say_active() or self._in_say_tail() or self.player.queued or self._held_live:
+            return None
+        if self.speech_start is not None and self.speech_start.speaking:
+            return None
+        marks = [mark for mark in (self.ready_at, self._sound_at, self.last_voice_at, self.last_speech_at)
+                 if mark is not None]
+        return max(marks) if marks else None
+
+    def reply_quiet(self, seconds: float = 1.0) -> bool:
+        """30 Nov 2026 handoff review: an empty playback queue is not the end of a streamed sentence.
+        Keep receiving until the last chunk has been quiet for a second and all held/queued/ahead audio has
+        played. Unlike at_rest this does not depend on gestures, a working VAD or pending motion tools.
+        """
+        return (self._inbox.empty() and not self._playing and not self._say_active() and not self.player.queued
+                and not self._held_live and not self._unheard_audio()
+                and (self.last_reply_at is None or self.clock() - self.last_reply_at >= seconds))
+
+    def at_rest(self, settle: float) -> bool:
+        """Whether this is a moment for one of 小慈's small idle movements (session.py, bridge/idle.py): the check-in
+        gestures switch is on; the chat is ready and its ending not decided; nothing of GPT-Live's voice or of Reachy's
+        own lines plays, is queued or is being made; the voice detector works and hears nobody; neither Reachy's sound
+        nor the patient's voice (its onset or its speaking) came within `settle` seconds; people are not talking to
+        each other (the bystander posture); and no tool motion (an emote, a dance, an emotion move) runs or waits."""
+        if not self.gestures or not self._ready or self.closing or self._stop_reason is not None:
+            return False
+        if self._playing or self._say_active() or self._in_say_tail() or self.player.queued or self._footed:
+            return False
+        if self.speech_start is None or self.speech_start.speaking:
+            return False
+        now = self.clock()
+        if any(mark is not None and now - mark < settle
+               for mark in (self._sound_at, self.last_voice_at, self.last_speech_at)):
+            return False
+        return self.hardware is None or not getattr(self.hardware, "pending_motion_jobs", 0)
+
     async def _play_loop(self) -> None:
         """One block every BLOCK_SECONDS on an absolute-deadline clock (silence when nothing may play), as TCU's
-        reachy_audio.py:96-127: small sleep overshoots never add up to a slower-than-real-time speaker."""
-        next_tick = self.clock()
+        reachy_audio.py:96-127: small sleep overshoots never add up to a slower-than-real-time speaker.
+
+        `next_tick` is where the next block starts on the SDK's playback timeline (on `clock`): the SDK keeps its
+        timestamps continuous from block to block (media.LIVE_PTS_RESYNC_SECONDS). With the speaker lead (0.18.8) a
+        block goes in once its place is less than `speaker_lead` away while queued sound may go ahead
+        (Player.may_go_ahead: not the block that would run GPT-Live's voice dry while more may come), so the SDK holds
+        up to that much of it and GStreamer's threads play it through a stall of this loop; silence still goes in just
+        in time (a reply starts as soon as at lead 0). With lead 0 every block goes in at its place, unfaded, as up to
+        0.18.7. While the timeline is more than a block ahead the loop looks again every block (new sound, a flush, a
+        'playing' due). Every sleep and push that comes back late is noted (_note_tick); nothing sent from here waits
+        for the socket (_report)."""
+        if self.wake_move is not None:
+            await self.wake_move.wait()   # also gates live audio when ready carried no opening
+        next_tick = self._speaker_started = self.clock()
         while True:
+            asked = self.clock()
+            playing = self._playing
             async with self._speaker_lock:
-                block, kind = self.player.block(self.clock())
+                now = self.clock()
+                if self._cleared:   # a flush emptied the SDK's player: its timeline starts afresh at this push
+                    self._cleared = False
+                    next_tick = min(next_tick, now)
+                position = next_tick
+                ahead = min(self.speaker_lead, max(0.0, position - now))   # heard this long from now
+                block, kind = self.player.block(now, ahead, fades=self.speaker_lead > 0)
+                if self.start_speech_wobble is not None and np.any(block):
+                    await self.start_speech_wobble(self.conversation_id)
                 await self._run_blocking(self.robot.push_audio, block.astype(np.float32) / 32768)
-            await self._after_block(block, kind)
+            now = self.clock()
+            self._note_tick(now - asked, now - position, playing)
+            self._after_block(block, kind, ahead)
             next_tick += BLOCK_SECONDS
             now = self.clock()
             if now - next_tick > LATE_RESET_SECONDS:
                 # Start afresh, never burst the missed blocks. The SDK keeps its playback timestamps continuous, so
                 # the next blocks would stay this late and the speaker would drop every one of them (the silent chats
-                # of 13 Oct 2026, media.LIVE_PTS_RESYNC_SECONDS): the gap goes to the speaker as silence first
+                # of 13 Oct 2026, media.LIVE_PTS_RESYNC_SECONDS): the gap goes to the speaker as silence first. With
+                # the speaker lead this comes only once a stall outlasted the sound pushed ahead (by
+                # LATE_RESET_SECONDS: next_tick is the end of what the SDK holds), and sound that comes back fades in
                 async with self._speaker_lock:
                     try:
                         filled = await self._run_blocking(self.robot.fill_live_audio)
@@ -762,57 +1358,147 @@ class LiveChat:
                         filled = 0.0
                 if filled:
                     self.late_fills += 1
+                self.player.gap()
                 next_tick = self.clock()
-            else:
-                await self._sleep(max(0.0, next_tick - now))
+                continue
+            while True:
+                lead = self.speaker_lead
+                due = next_tick - (lead if lead and self.player.may_go_ahead(now) else 0.0)
+                if lead and self._cleared:
+                    due = now   # a flush emptied the SDK's player: the next block goes in at once
+                if not lead or due - now <= BLOCK_SECONDS:
+                    await self._speaker_sleep(max(0.0, due - now), next_tick)
+                    break
+                await self._speaker_sleep(BLOCK_SECONDS, next_tick)   # the SDK holds more than a block: look again
+                now = self.clock()
+                self._report_heard(now)
 
-    async def _after_block(self, block: np.ndarray, kind: str | None) -> None:
-        """'playing' at the first block with sound, 'idle' IDLE_QUIET_BLOCKS after the last one; the gestures follow."""
+    async def _speaker_sleep(self, seconds: float, next_tick: float) -> None:
+        """The play loop's sleep; one that comes back late is noted (_note_tick)."""
+        asked = self.clock() + seconds
+        playing = self._playing
+        await self._sleep(seconds)
+        now = self.clock()
+        self._note_tick(now - asked, now - next_tick, playing)
+
+    def _note_tick(self, late: float, behind: float, playing: bool) -> None:
+        """A sleep or a push of the play loop came back `late` seconds later than asked; `behind`: how far the SDK's
+        timeline (the end of what it holds, or the block just pushed) is behind now (negative: sound still ahead);
+        `playing`: Reachy made sound meanwhile. More than STALL_SECONDS late is a stall: counted, and logged at most
+        once per STALL_LOG_SECONDS. The SDK starts its timeline afresh (a gap) when a block comes more than
+        LIVE_PTS_RESYNC_SECONDS behind it; within LATE_RESET_SECONDS its ~100 ms latency still plays it."""
+        if playing and late > self.max_late_speaking:
+            self.max_late_speaking = late
+        if late <= STALL_SECONDS:
+            return
+        self.stalls += 1
+        self.speech_stalls += playing
+        now = self.clock()
+        if self._stall_logged_at is not None and now - self._stall_logged_at < STALL_LOG_SECONDS:
+            self._stalls_unlogged += 1
+            return
+        more, self._stalls_unlogged, self._stall_logged_at = self._stalls_unlogged, 0, now
+        reanchor = behind > LIVE_PTS_RESYNC_SECONDS
+        if behind <= 0:
+            what = f"covered: the speaker still held {round(-behind * 1000)} ms"
+        elif behind <= LATE_RESET_SECONDS:
+            what = f"{round(behind * 1000)} ms behind the speaker's timeline, within its latency"
+        else:
+            what = f"{round(behind * 1000)} ms behind the speaker's timeline: a gap"
+        log.log(logging.WARNING if playing and behind > LATE_RESET_SECONDS else logging.INFO,
+                "[SPEAKER] live chat %s: stall at %.1f s, the speaker loop came back %d ms late (lead %d ms); %s; "
+                "sound %s; the SDK %s%s", self.conversation_id, now - (self._speaker_started or now),
+                round(late * 1000), round(self.speaker_lead * 1000), what, "playing" if playing else "silent",
+                "re-anchors its timeline (over 200 ms behind)" if reanchor else "keeps its timeline",
+                f" (+{more} stalls since the last line)" if more else "")
+
+    def _after_block(self, block: np.ndarray, kind: str | None, ahead: float = 0.0) -> None:
+        """'playing' at the first block with sound, 'idle' IDLE_QUIET_BLOCKS after the last one, but never while
+        Reachy's own line is still queued or being made (a pause in a kept copy, or quiet at its end): the server
+        sends its own audio on 'idle' (live_session.speak, the reminder), and _audio would drop it. The gestures
+        follow. `ahead`: the block is heard that long from now (the speaker lead, 0.18.8): 'playing' and the speaking
+        gesture wait for that moment (_report_heard), so 'playing' still means the patient hears Reachy, within the
+        SDK's latency as at lead 0; the echo guard counts from it (_sound_at), and 'idle' and the microphone's silence
+        after Reachy's own line also wait for IDLE_QUIET_SECONDS / SAY_TAIL_SECONDS after the block that went in ahead
+        is heard. The reports go through the outbox, never waited for here."""
+        if self._petting_echo is not None:
+            self._petting_echo.add(block)
+        now = self.clock()
+        heard = now + ahead
         if kind in (SAY, STILL):
             self._say_tail = SAY_TAIL_BLOCKS
+            self._say_heard_at = heard if ahead > 0 else None
         elif self._say_tail:
             self._say_tail -= 1
+        if kind is not None:
+            self._audio_heard_at = heard
+        if (self._wake_opening is not None and self._wake_opening.done() and not self._held_live
+                and not self.player.has(SAY, STILL)):
+            self._wake_opening = None   # wake_ack has played: a later line of Reachy's own drops GPT-Live's voice again
         if kind is not None and int(np.abs(block.astype(np.int32)).max()) > ONSET_LEVEL:
+            if self._wake_ack_pending and kind in (SAY, STILL) and self.wake_move is not None:
+                self._wake_ack_pending = False
+                self.wake_move.ack_at = self.wake_move.clock() + ahead
+                self.wake_move.timeline()
             self._quiet = 0
-            self._sound_at = self.clock()
-            self._set_gesture(None if kind == STILL else "speak")
+            self._sound_at, self._sound_ahead = heard, ahead > 0
             if not self._playing:
                 self._playing = True
-                await self._send({"type": "playing"})
+                self._playing_at, self._playing_kind = heard, kind
+            elif self._playing_at is None:
+                self._set_gesture(None if kind == STILL else "speak")
         elif self._playing:
             self._quiet += 1
-            if self._quiet >= IDLE_QUIET_BLOCKS:
+            if (self._quiet >= IDLE_QUIET_BLOCKS and not self._say_active()
+                    and not (self._sound_ahead and now < self._sound_at + IDLE_QUIET_SECONDS)):
                 self._playing = False
                 self._set_gesture(None)
-                await self._send({"type": "idle"})
+                if self._playing_at is None:   # never 'idle' without 'playing': that sound was never heard
+                    self._report({"type": "idle"})
+                self._playing_at = None
+        self._report_heard(now)
+
+    def _report_heard(self, now: float) -> None:
+        """'playing' and the speaking gesture (still for the help line) once the first block with sound is heard."""
+        if self._playing_at is not None and now >= self._playing_at:
+            self._playing_at = None
+            self._set_gesture(None if self._playing_kind == STILL else "speak")
+            self._report({"type": "playing"})
 
     async def _flush(self, report: bool = True) -> None:
-        """Drop everything queued, here and in the SDK, at once; `report`: tell the server Reachy is idle again."""
+        """Drop everything queued, here and in the SDK (also what went in ahead: the speaker lead), at once; `report`:
+        tell the server Reachy is idle again (only after a 'playing': sound cut before it was heard is no sound)."""
         async with self._speaker_lock:
             self.player.flush()
             try:
                 await self._run_blocking(self.robot.clear_live_audio)
+                self._cleared, self._audio_heard_at = True, None
             except Exception:
                 log.exception("live chat %s: clearing the speaker failed", self.conversation_id)
         if self._playing:
-            self._playing, self._quiet = False, 0
+            heard = self._playing_at is None
+            self._playing, self._quiet, self._playing_at = False, 0, None
             self._set_gesture(None)
-            if report:
-                await self._send({"type": "idle"})
+            if report and heard:
+                self._report({"type": "idle"})
 
     async def _drain(self) -> None:
         """After the server's end or fallback, a dropped connection, or a stop() with a last line, nothing more comes:
         what is queued (Reachy's help line or last line above all) plays now without waiting for the buffer, for
-        DRAIN_LIMIT_SECONDS at most, until a stop() that comes meanwhile (a last line is never cut so)."""
+        DRAIN_LIMIT_SECONDS at most, until a stop() that comes meanwhile (a last line is never cut so). It watches the
+        play loop by name, never by its place in _workers: the microphone's sender (robot app 0.18.4) ends as soon as
+        the server closes the socket, and watching it cut the help line after a risk end. With the speaker lead
+        (0.18.8) it also waits until the last block of sound that went in ahead is heard; what is left then is the
+        SDK's own latency, as at lead 0 (media.LIVE_TAIL_SECONDS)."""
         self.player.finish()
         deadline = self.clock() + DRAIN_LIMIT_SECONDS
-        speaker = self._workers[2]
-        while ((self._saying or self.player.queued) and self.clock() < deadline and not speaker.done()
-               and (self._stop_reason is None or self._last_line_queued)):
+        speaker = self._speaker_task
+        while ((self._says or self._saying or self.player.queued or self._unheard_audio()) and self.clock() < deadline
+               and not speaker.done() and (self._stop_reason is None or self._last_line_queued or self._finish_reply)):
             await self._sleep(BLOCK_SECONDS)
 
     def _set_gesture(self, mode: str | None) -> None:
-        if not self.gestures or mode == self._gesture_mode:
+        if not self.gestures or not self.motion_ready() or mode == self._gesture_mode:
             return
         self._gesture_mode = mode
         try:

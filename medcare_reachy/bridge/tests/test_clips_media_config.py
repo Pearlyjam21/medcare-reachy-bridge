@@ -1,3 +1,4 @@
+import logging
 import sys
 import types
 import wave
@@ -83,6 +84,70 @@ def test_med_prompt_prefers_per_medication_clip(tmp_path):
     player.play_med_prompt(42)
     player.play_med_prompt(7)
     assert [p.name for p in robot.paths] == ["med_42.wav", "med_prompt_generic.wav"]
+
+
+class KeptLines:
+    """LineCache stand-in: kept() answers the copies in `files` (line id -> path); `error` makes it raise."""
+
+    def __init__(self, files=None, error=None):
+        self.files, self.error = dict(files or {}), error
+
+    def kept(self, line_id, key=None):
+        if self.error is not None:
+            raise self.error
+        return self.files.get(line_id)
+
+
+def test_every_clip_plays_the_kept_copy_in_the_live_voice_before_the_manifest_wav(tmp_path):
+    """The contract of 19 Oct 2026: every line in the GPT voice. The kept copy of the clip's id (bridge/lines.py) plays
+    when there is one, else the manifest's Matcha WAV; English, which has no manifest WAVs, gets a voice too."""
+    write_wav(tmp_path / "zh-TW" / "thanks.wav", np.zeros(160))
+    write_wav(tmp_path / "zh-TW" / "help.wav", np.zeros(160))
+    write_wav(tmp_path / "zh-TW" / "med_prompt_generic.wav", np.zeros(160))
+    kept = tmp_path / "lines" / "thanks.wav"
+    write_wav(kept, np.zeros(1600))
+    write_wav(tmp_path / "lines" / "med_prompt_generic.wav", np.zeros(800))
+    write_wav(tmp_path / "lines" / "searching.wav", np.zeros(800))
+    robot = RecordingRobot()
+    lines = KeptLines({"thanks": kept, "med_prompt_generic": tmp_path / "lines" / "med_prompt_generic.wav",
+                       "searching": tmp_path / "lines" / "searching.wav"})
+    player = ClipPlayer(robot, tmp_path, "zh-TW", lines=lines)
+    assert player.play("thanks") is True and player.play("help") is True
+    player.play_med_prompt(7)                              # no clip for medicine 7: the generic prompt's kept copy
+    assert player.play("searching") is True                # no manifest WAV at all: the kept copy still plays
+    assert robot.paths == [kept, tmp_path / "zh-TW" / "help.wav", tmp_path / "lines" / "med_prompt_generic.wav",
+                           tmp_path / "lines" / "searching.wav"]
+    assert player.played == ["thanks", "help", "med_prompt_generic", "searching"] and player.missing == set()
+
+    english = ClipPlayer(RecordingRobot(), tmp_path, "en", lines=KeptLines({"thanks": kept}))
+    assert english.play("thanks") is True and english.robot.paths == [kept]
+
+
+def test_the_kept_copy_of_the_mm_and_the_thinking_phrases_plays_too(tmp_path):
+    write_wav(tmp_path / "lines" / "ack.wav", np.zeros(8000))          # 0.5 s
+    write_wav(tmp_path / "lines" / "thinking_2.wav", np.zeros(16000))  # 1 s
+    lines = KeptLines({"ack": tmp_path / "lines" / "ack.wav", "thinking_2": tmp_path / "lines" / "thinking_2.wav"})
+
+    class Robot(RecordingRobot):
+        def play_clip(self, path, wait=True):
+            return super().play_clip(path)
+
+    player = ClipPlayer(Robot(), tmp_path, "zh-TW", lines=lines)
+    assert player.start("ack") == pytest.approx(0.5)
+    assert player.think_aloud() == pytest.approx(1.0)                  # the only phrase with a voice
+    assert player.played == ["ack", "thinking_2"]
+
+
+def test_a_line_cache_that_fails_never_stops_a_clip(tmp_path, caplog):
+    write_wav(tmp_path / "zh-TW" / "thanks.wav", np.zeros(160))
+    robot = RecordingRobot()
+    player = ClipPlayer(robot, tmp_path, "zh-TW", lines=KeptLines(error=OSError("disk")))
+    with caplog.at_level(logging.WARNING, logger="medcare_reachy.bridge.clips"):
+        assert player.play("thanks") is True and player.play("thanks") is True
+    assert robot.paths == [tmp_path / "zh-TW" / "thanks.wav"] * 2
+    assert len([r for r in caplog.records if "kept copy" in r.getMessage()]) == 1   # logged once per clip
+    player.lines = None                                    # set after the start, as service.default_bridge does
+    assert player.play("thanks") is True
 
 
 def test_crop_4_3_centre_crops_16_9_to_640x480():
@@ -205,3 +270,23 @@ def test_robot_hands_the_stream_the_camera_frame_and_crops_only_for_get_frame():
     assert robot.get_frame().shape == (480, 640, 3)
     mini.media = types.SimpleNamespace(get_frame=lambda: None)
     assert robot.get_camera_frame() is None and robot.get_frame() is None
+
+
+def test_without_matcha_wavs_only_the_kept_copies_and_the_servers_medicine_clips_play(tmp_path):
+    """0.18.0, the user's request of 15 Nov 2026 (no Matcha anywhere): the manifest's WAVs, rendered with Matcha by the
+    deploy, never play; a clip plays from its kept copy in the live voice, a medicine's clip (rendered by the server in
+    the live voice) from its file, and a clip with neither is missing until its copy comes."""
+    for clip_id in ("thanks", "help", "med_7_1"):
+        write_wav(tmp_path / "zh-TW" / f"{clip_id}.wav", np.zeros(160))
+    kept = tmp_path / "lines" / "thanks.wav"
+    write_wav(kept, np.zeros(1600))
+    robot = RecordingRobot()
+    lines = KeptLines({"thanks": kept})
+    player = ClipPlayer(robot, tmp_path, "zh-TW", lines=lines, wavs=False)
+    assert player.audit() == set()                      # the WAVs on disk don't count
+    assert player.play("thanks") is True and player.play("help") is False
+    assert player.play_med_prompt(7, 1) is True
+    assert robot.paths == [kept, tmp_path / "zh-TW" / "med_7_1.wav"] and player.missing == {"help"}
+    write_wav(tmp_path / "lines" / "help.wav", np.zeros(800))
+    lines.files["help"] = tmp_path / "lines" / "help.wav"   # its copy came
+    assert player.play("help") is True and player.missing == set()

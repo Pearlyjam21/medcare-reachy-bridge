@@ -136,3 +136,43 @@ def test_the_app_client_fetches_a_clip_with_its_key_and_treats_everything_else_a
     assert event == {"event": "robot:t:1:not_seen", "queued": True}
     assert seen[0][1:3] == ("/api/device/clips/med/10", {"position": "1", "language": "zh-TW"}) and seen[0][3] is None
     assert seen[1][3] == '"k1"' and seen[3][1] == "/api/device/tasks/t/event"
+
+
+def test_the_app_client_fetches_a_line_with_its_key_and_tells_a_missing_one_from_a_failure():
+    seen = []
+
+    def handler(request):
+        seen.append((request.url.path, dict(request.url.params), request.headers.get("If-None-Match")))
+        if request.url.path.endswith("/line/helpline"):
+            return httpx.Response(500)
+        if request.url.path.endswith("/line/opening"):
+            return httpx.Response(404, json={"detail": "No line clip"})
+        if request.headers.get("If-None-Match") == '"k1"':
+            return httpx.Response(304)
+        return httpx.Response(200, content=WAV, headers={"ETag": '"k1"', "Content-Type": "audio/wav"})
+
+    async def run():
+        async with AppClient("http://app:8001", "rdv1.token", transport=httpx.MockTransport(handler)) as client:
+            fresh = await client.line_clip("rest", "zh-TW")
+            same = await client.line_clip("rest", "zh-TW", etag="k1")
+            missing = await client.line_clip("opening", "zh-TW", etag="k0")
+            failed = await client.line_clip("helpline", "en")
+            return fresh, same, missing, failed, client.unreachable_since
+
+    fresh, same, missing, failed, outage = asyncio.run(run())
+    assert fresh == (WAV, "k1") and same == "unchanged" and missing == "missing" and failed is None
+    assert outage is None                                                  # a 500 here starts no outage
+    assert seen[0] == ("/api/device/clips/line/rest", {"language": "zh-TW"}, None)
+    assert seen[1][2] == '"k1"' and seen[2][2] == '"k0"'
+    assert seen[3] == ("/api/device/clips/line/helpline", {"language": "en"}, None)
+
+
+def test_a_line_fetch_that_cannot_reach_the_server_is_none_and_starts_no_outage():
+    def handler(request):
+        raise httpx.ConnectError("down", request=request)
+
+    async def run():
+        async with AppClient("http://app:8001", "rdv1.token", transport=httpx.MockTransport(handler)) as client:
+            return await client.line_clip("rest", "zh-TW"), client.unreachable_since
+
+    assert asyncio.run(run()) == (None, None)

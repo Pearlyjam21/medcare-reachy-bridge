@@ -2,10 +2,12 @@
 
 import asyncio
 import copy
+import errno
 import json
 import time
 from collections import deque
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 import numpy as np
 
@@ -28,6 +30,10 @@ class FakeClock:
 
 class FakeRobot:
     def __init__(self, reachable=True):
+        self.awake = False
+        self.motion_fault = False
+        self.wobbling = False
+        self.wobbles = []   # (on/off, chat/reason, position in calls), without changing older motion assertions
         self.reachable = reachable
         self.calls = []
         self.gesture_error = None   # raised by gesture() when set
@@ -50,6 +56,33 @@ class FakeRobot:
         self.dance_seconds = 0.0    # how long play_move() takes (polling should_stop every 5 ms)
         self.danced = []            # the names play_move() got, dances and emotion moves alike
         self.affects = []           # what express() got
+        # Reachy's own lines from their kept copies in the live voice (bridge/session.py _play_line):
+        self.clips_played = []      # the paths play_clip() got
+        self.play_clip_error = None  # raised by play_clip() when set
+        # The chat's face following (0.18.5, media.ReachyRobot's gaze calls):
+        self.gazes = []             # ("gaze", yaw, pitch) per set_gaze, ("release_gaze",) per release_gaze, in order
+        self.gaze_answer = None     # what gaze_angles(u, v) answers: (yaw, pitch), a function of (u, v), or None for
+                                    # a nominal linear mapping (60° x 45°, left and down positive)
+        self.gaze_none = False      # gaze_angles() answers None (no camera)
+        self.gaze_refused = False   # set_gaze() and release_gaze() refuse (False) while set
+        self.gaze_error = None      # raised by gaze_angles() and set_gaze() when set
+        self.gaze_busy = False      # what gaze_moving() answers
+        self.dancing = False        # a recorded move plays (media.ReachyRobot.dancing)
+
+    def enable_speech_wobble(self, chat_id=None):
+        if self.motion_fault or not self.awake:
+            return False
+        if not self.wobbling:
+            self.wobbling = True
+            self.wobbles.append(("on", chat_id, len(self.calls)))
+        return True
+
+    def disable_speech_wobble(self, why="chat ended"):
+        if not self.wobbling:
+            return False
+        self.wobbling = False
+        self.wobbles.append(("off", why, len(self.calls)))
+        return True
 
     def get_audio(self):
         return self.mic.popleft() if self.mic else None
@@ -84,6 +117,18 @@ class FakeRobot:
         self.affects.append(affect)
         self.calls.append(f"express:{affect}")
 
+    def react(self, variant):
+        self.calls.append(f"react:{variant}")
+
+    def footing(self, side):
+        self.calls.append(f"footing:{side}")
+
+    def look(self, yaw_deg, pitch_deg, antennas_deg=(0.0, 0.0)):
+        self.calls.append(f"look:{yaw_deg:.1f},{pitch_deg:.1f}")
+
+    def get_camera_frame(self):
+        return getattr(self, "camera_frame", None)   # a family call's camera (bridge/call.py)
+
     def play_move(self, library, name, should_stop):
         if name not in self.move_names(library):
             raise ValueError(f"Move {name} not found")
@@ -113,6 +158,18 @@ class FakeRobot:
         if self.gesture_error is not None:
             raise self.gesture_error
 
+    def play_clip(self, path, wait=True, should_stop=None):
+        if should_stop is not None and should_stop():
+            return False
+        if self.play_clip_error is not None:
+            raise self.play_clip_error
+        self.clips_played.append(Path(path))
+        self.calls.append(f"play_clip:{Path(path).stem}")
+        return True
+
+    def stop_clip(self):
+        self.calls.append("stop_clip")
+
     def is_reachable(self):
         self.calls.append("is_reachable")
         return self.reachable
@@ -122,10 +179,19 @@ class FakeRobot:
         return True
 
     def wake(self):
+        self.awake = True
         self.calls.append("wake")
 
     def sleep(self):
+        self.awake = False
         self.calls.append("sleep")
+
+    def handoff_ready(self):
+        return self.awake and not self.motion_fault
+
+    def hold_for_handoff(self):
+        self.calls.append("hold_for_handoff")
+        return self.handoff_ready()
 
     def hold_head(self):
         self.calls.append("hold_head")
@@ -136,11 +202,45 @@ class FakeRobot:
     def get_frame(self):
         return self.frame
 
-    def look_at(self, u, v, duration=0.35):
-        self.calls.append(f"look_at:{u:.2f},{v:.2f}")
+    def start_gaze(self, *, max_speed, limits):
+        self.calls.append("start_gaze")
+        self.gaze_settings = (max_speed, limits)
+        if self.gaze_error is not None:
+            raise self.gaze_error
+        return None if self.gaze_refused else getattr(self, "measured_gaze", (0.0, 0.0))
 
-    def look_around(self, step):
+    def look_around(self, step, short=False):
         self.calls.append(f"look_around:{step}")
+
+    def gaze_angles(self, u, v):
+        if self.gaze_error is not None:
+            raise self.gaze_error
+        if self.gaze_none:
+            return None
+        if callable(self.gaze_answer):
+            return self.gaze_answer(u, v)
+        if self.gaze_answer is not None:
+            return self.gaze_answer
+        return (0.5 - u) * 60.0, (v - 0.5) * 45.0
+
+    def set_gaze(self, yaw_deg, pitch_deg):
+        if self.gaze_error is not None:
+            raise self.gaze_error
+        self.calls.append(f"gaze:{yaw_deg:.1f},{pitch_deg:.1f}")
+        if self.gaze_refused:
+            return False
+        self.gazes.append(("gaze", round(yaw_deg, 1), round(pitch_deg, 1)))
+        return True
+
+    def release_gaze(self):
+        self.calls.append("release_gaze")
+        if self.gaze_refused:
+            return False
+        self.gazes.append(("release_gaze",))
+        return True
+
+    def gaze_moving(self):
+        return self.gaze_busy
 
 
 class FakeClips:
@@ -176,6 +276,58 @@ class FakeClips:
         return True
 
 
+class FakeLines:
+    """LineCache stand-in (bridge/lines.py): `files` maps a line id to (the WAV path kept() answers, its key);
+    refresh() only records what it was asked for, one list per call. fetch() records the id in `fetched` and answers
+    `answers[id]` (an exception is raised) after `fetch_seconds`, else "unchanged" for a line in `files` and "dropped"
+    for one that is not."""
+
+    def __init__(self):
+        self.files = {}
+        self.refreshed = []
+        self.fetched = []
+        self.answers = {}
+        self.fetch_seconds = 0.0
+        self.held = False       # hold(): the background refresh waits (a dose's intake)
+        self.holds = []         # every hold() call, in order
+
+    def hold(self, held):
+        self.held = held
+        self.holds.append(held)
+
+    def kept(self, line_id, key=None):
+        found = self.files.get(line_id)
+        if found is None or (key is not None and found[1] != key):
+            return None
+        return found[0]
+
+    def refresh(self, ids):
+        self.refreshed.append(list(ids))
+        return None
+
+    async def fetch(self, line_id):
+        self.fetched.append(line_id)
+        await asyncio.sleep(self.fetch_seconds)
+        answer = self.answers.get(line_id, "unchanged" if line_id in self.files else "dropped")
+        if isinstance(answer, BaseException):
+            raise answer
+        return answer
+
+
+def refuse_stat(monkeypatch, folder, code=errno.EACCES):
+    """The robot cannot look into `folder`: a permission fault (EACCES, what Linux answers for a folder the app may not
+    search) or a failing SD card (EIO). Every stat of a path in it raises, and pathlib's is_file passes that on: it
+    hides only "not found" and a few like it."""
+    stat = Path.stat
+
+    def refused(self, *args, **kwargs):
+        if Path(self).parent == Path(folder):
+            raise OSError(code, "refused by the test", str(self))   # OSError(EACCES, ...) is a PermissionError
+        return stat(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", refused)
+
+
 class FakeVoice:
     """DoneListener stand-in: tests call say() to make the patient say they finished."""
 
@@ -189,16 +341,45 @@ class FakeVoice:
         self.heard = None
         self.utterances = []
         self.spoken = []
-        self.pause = None       # chat: when the VAD released what the patient said (heard_pause)
+        self.pause = None       # when the VAD released what the patient said (heard_pause; done mode: the latest)
         self.speaking = False   # chat: hears_speech()
-        self.acks = []          # chat: (when, seconds) of each note_ack
+        self.acks = []          # (when, seconds) of each note_ack (chat, and while a dose is watched)
         self.suspended = False  # a live chat reads the microphone meanwhile (suspend / resume)
         self.handovers = []     # "suspend" / "resume", in order
+        self.meal = None        # meal mode: (what the first utterance answered, "cloud" or "local") once decoded
+        self.begun = False      # meal mode: the patient began to speak (answer_begun)
+        self.modes = []         # the mode of each set_active(True, ...) that turned listening on
+        self.listen_from = None   # meal mode: when listening began (listening_since; a test may move it later)
 
     def set_active(self, active, mode="done"):
         if active != self.active:
             self.activity.append(active)
+            if active:
+                self.modes.append(mode)
+        if (active and not self.active) or mode != self.mode:   # as DoneListener: a new period forgets the answer
+            self.meal, self.begun = None, False
+            self.listen_from = self.clock.monotonic()
         self.active, self.mode = active, mode
+
+    def begins(self):
+        """Meal mode: the patient begins to answer the meal question; their words are not decoded yet."""
+        assert self.active and self.mode == "meal" and self.holds == 0, "not listening for the meal answer"
+        self.begun = True
+
+    def answers(self, answer, source="cloud"):
+        """Meal mode: the patient's first utterance is decoded; `answer` is what meal_answer made of it."""
+        assert self.active and self.mode == "meal" and self.holds == 0, "not listening for the meal answer"
+        self.begun, self.meal = True, (answer, source)
+
+    def meal_heard(self):
+        return self.meal if self.mode == "meal" else None
+
+    def answer_begun(self):
+        return self.mode == "meal" and self.begun
+
+    def listening_since(self):
+        listening = self.active and self.mode == "meal" and self.holds == 0 and not self.suspended
+        return self.listen_from if listening else None
 
     def hold(self):
         self.holds += 1
@@ -233,6 +414,12 @@ class FakeVoice:
         assert not self.suspended, "the live chat has the microphone"
         if self.pause is None:
             self.pause = self.clock.monotonic() if ended is None else ended
+
+    def releases(self, ended=None):
+        """Done mode: the VAD released what the patient said while a dose is watched; Whisper is still decoding it.
+        Each utterance replaces the last (nothing is handed over in this mode)."""
+        assert self.active and self.mode == "done" and self.holds == 0, "not listening for 'I finished'"
+        self.pause = self.clock.monotonic() if ended is None else ended
 
     def heard_pause(self):
         return self.pause
@@ -314,9 +501,15 @@ class FakeStream:
         self.camera = FakeCamera()
         self.max_fps = None     # set_max_fps(): the companion session's camera rate, None for the stream's own
         self.frame_seq = 0      # the attached session's last streamed frame (MonitorStream's; tests set it)
+        self.focused = None     # focus(): None, "search" or "intake" (a dose task's camera)
+        self.focuses = []       # every focus() call, in order
 
     def set_max_fps(self, fps):
         self.max_fps = fps
+
+    def focus(self, mode):
+        self.focused = mode
+        self.focuses.append(mode)
 
     def attach(self, monitor):
         self.attached = monitor
@@ -354,6 +547,12 @@ class FakeApp:
         self.companion_starts = []   # conversation_start's `companion`, per call
         self.monitor_companion = []   # monitor_start's `companion`, per call
         self.med_clips = {}           # (med_id, position) -> (wav bytes, key) the server's clip route answers
+        self.requests = []            # the confirmation requests filed: {"confirmation_id", "intk_ids", "status"}
+        self.polls_down = 0           # family_answer() answers None (a failed poll) this many more times
+        self.poll_seconds = 0.0       # ... and takes this long (the clock moves on)
+        self.speech = {}              # key -> the WAV bytes the speech clip route answers (speech_clip)
+        self.speech_seconds = 0.0     # ... after this long
+        self.opening = {}             # more fields of conversation_start's answer (its clip)
 
     def _maybe_fail(self, name):
         queue = self.fail.get(name)
@@ -380,7 +579,34 @@ class FakeApp:
         self.calls.append(("confirmation", intk_id, source, evidence))
         self._maybe_fail("confirmation")
         self.dose(intk_id)["intake_stats"] = "pending_confirmation"
-        return {"confirmation_id": "c1"}
+        # as the server: the task stays open at least CONFIRM_WAIT_EXTEND_SECONDS (600 s) more
+        expires = datetime.fromisoformat(self.current_task["expires_at"])
+        self.current_task["expires_at"] = max(expires, self.clock.wall() + timedelta(seconds=600)).isoformat()
+        request = {"confirmation_id": f"conf-{len(self.requests) + 1}", "intk_ids": [intk_id], "status": "open"}
+        self.requests.append(request)
+        return {"confirmation_id": request["confirmation_id"]}
+
+    async def family_answer(self, task_id, confirmation_id=None):
+        """GET /tasks/{id}/confirmation as AppClient answers it: the request `confirmation_id` names, else the newest,
+        or {"status": "none"}; None while `polls_down` lasts. AppClient never raises: an exception queued in `fail`
+        is raised all the same, to show the session survives it."""
+        self.calls.append(("family_answer", confirmation_id))
+        self.clock.t += self.poll_seconds   # its round trip
+        self._maybe_fail("family_answer")
+        if self.polls_down:
+            self.polls_down -= 1
+            return None
+        found = [request for request in self.requests
+                 if confirmation_id is None or request["confirmation_id"] == confirmation_id]
+        return copy.deepcopy(found[-1]) if found else {"status": "none"}
+
+    def answer(self, intk_id, status):
+        """Family's answer on LINE to the dose's newest request, as the server resolves it: "denied" puts the dose
+        back to pending, "confirmed" records it taken."""
+        request = [request for request in self.requests if intk_id in request["intk_ids"]][-1]
+        request["status"] = status
+        if status in ("denied", "confirmed"):
+            self.dose(intk_id)["intake_stats"] = "pending" if status == "denied" else "taken"
 
     async def task_event(self, task_id, intk_id, outcome, evidence):
         self.calls.append(("task_event", intk_id, outcome, evidence))
@@ -417,7 +643,13 @@ class FakeApp:
         self._maybe_fail("conversation_start")
         self.turn_ids = 1
         return {"conversation_id": "c1", "reply": "今天感覺怎麼樣？", "speech_text": "今天感觉怎么样？", "end": False,
-                "reply_turn_id": 1}
+                "reply_turn_id": 1, **self.opening}
+
+    async def speech_clip(self, key, language):
+        """GET /clips/speech/{key} as AppClient answers it: `speech[key]`, or None (a 404, a failure)."""
+        self.calls.append(("speech_clip", key, language))
+        await asyncio.sleep(self.speech_seconds)
+        return self.speech.get(key)
 
     async def conversation_turn(self, conversation_id, text, metrics=None):
         self.calls.append(("conversation_turn", conversation_id, text, metrics))
@@ -523,7 +755,7 @@ def make_task(doses, *, status="leased", reason="upcoming", auto_record=True, ex
 
 
 class Harness:
-    def __init__(self, task, robot=None, voice=False, speaker=False, **session):
+    def __init__(self, task, robot=None, voice=False, speaker=False, lines=None, **session):
         self.clock = FakeClock()
         self.app = FakeApp(task, self.clock)
         self.robot = robot or FakeRobot()
@@ -531,13 +763,20 @@ class Harness:
         self.stream = FakeStream()
         self.voice = FakeVoice(self.clock) if voice else None
         self.speaker = FakeSpeaker(robot=self.robot) if speaker else None
+        self.lines = lines or FakeLines()
         self.slot = SlotSession(copy.deepcopy(task), app=self.app, robot=self.robot, clips=self.clips,
                                 stream=self.stream, voice=self.voice, speaker=self.speaker, clock=self.clock,
-                                **session)
+                                lines=self.lines, **session)
 
     def tick(self, advance=0.0):
         self.clock.t += advance
-        asyncio.run(self.slot.tick())
+        async def step():
+            await self.slot.tick()
+            # Give immediate background I/O completions a turn, as the runner's
+            # persistent event loop does between ticks. Never wait for slow I/O.
+            for _ in range(6):
+                await asyncio.sleep(0)
+        asyncio.run(step())
 
     def see(self, **state):
         """Pretend the attached monitor session answered with this public() state."""
@@ -566,6 +805,8 @@ class Harness:
         self.tick()   # starts the dose session
         self.see(identity_status="verified")
         self.tick()
+        if self.slot.state == "MED_PROMPT" and self.slot.prompt_at > self.clock.t:
+            self.tick(self.slot.prompt_at - self.clock.t)
         assert self.slot.state == "WATCHING"
 
     def statuses(self):

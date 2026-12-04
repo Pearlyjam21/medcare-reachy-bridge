@@ -2,18 +2,32 @@
 
 import asyncio
 import logging
+import math
+import statistics
 import time
 from collections import deque
 
 from medcare_reachy.bridge import __version__
 from medcare_reachy.bridge.app_client import BridgeError, NotAuthorised
 from medcare_reachy.bridge.camera_watch import NOT_WORKING, CameraWatchdog
-from medcare_reachy.bridge.multimodal.governor import ComputeGovernor
-from medcare_reachy.bridge.session import SlotSession
+from medcare_reachy.bridge.microphone import control_url
+from medcare_reachy.bridge.multimodal.governor import LAPTOP, ComputeGovernor
+from medcare_reachy.bridge.session import (SlotSession, REST_AFTER_SECONDS, MEDICINE_SEARCH_TIMEOUT,
+                                           timing_seconds)
+from medcare_reachy.bridge import call as family_call
+from medcare_reachy.bridge.live import FEATURES as LIVE_FEATURES
 
 log = logging.getLogger(__name__)
 
 CAPTURE_FPS = 15.0
+# Pill intake (focus "intake": the dose's own camera session, MED_PROMPT and WATCHING, robot app 0.18.3): frames go out
+# at up to this rate, the camera's own. Reachy Mini 1.8.3's daemon (what the robot runs since its reset of 12 Oct 2026)
+# runs the Wireless camera at 1280x720 and 30 fps (media_server._build_libcamera_source, the default resolution of
+# camera_constants.ReachyMiniWirelessCamSpecs) and hands apps every frame (its unixfdsink IPC branch has no rate cap;
+# IPC_FPS = 10 was daemon 1.11's). The server takes what it can: with MAX_FRAMES_IN_FLIGHT unanswered, a frame that
+# finds no free slot is dropped, so a slower server sets the rate.
+INTAKE_FPS = 30.0
+FOCUS_MODES = (None, "search", "intake")
 FRAME_WAIT_STEPS = 100         # up to ~0.5 s (5 ms polls) for a free slot before dropping a frame
 # On a phone hotspot one 45 KB frame took ~0.2 s to reach the laptop and come back, so with one frame in flight the
 # stream topped out near 5 fps. Smaller frames and a few in flight keep it near the 15 fps the server needs.
@@ -27,6 +41,7 @@ FRAME_POLL_SECONDS = 0.005     # between reads that found no new frame (the SDK 
 SERVER_FPS_MIN = 12.0          # the server records only at >= 12 fps (app/services/monitor_service.py FPS_MIN)
 STALL_SECONDS = 0.25           # a longer gap between streamed frames makes the server call the stream degraded
 STALL_LOG_SECONDS = 1.0        # at most one stall line per this long (a broken camera would log every frame)
+STREAM_HEALTH_SECONDS = 30.0  # one summary per window, and the remaining window when the session ends
 VISION_INTERVAL = 0.5          # identity-only snapshots, 2 fps (the server re-checks identity every 0.5 s)
 EMOTION_INTERVAL = 0.5         # emotion is scored on the robot, at most 2 fps, only for the verified face
 # When the governor hands emotion to the laptop the stream switches to sending frames (even with on-robot
@@ -34,8 +49,10 @@ EMOTION_INTERVAL = 0.5         # emotion is scored on the robot, at most 2 fps, 
 JPEG_QUALITY = 75
 FPS_WINDOW = 10.0
 HEARTBEAT_SECONDS = 10.0
+CONTROL_URL_TIMEOUT = 1.0      # finding the control address (microphone.control_url; a host name needs a DNS lookup)
 TICK_SECONDS = 0.2
 TASK_WAIT = 25
+HANDOFF_SECONDS = 10.0   # only the immediately following lease may reuse a chat's awake pose
 RESUMABLE = frozenset({"app_unreachable"})   # slot results that leave the task leased to us
 
 
@@ -114,12 +131,14 @@ class MonitorStream:
     says so: with on-robot landmarks it rides on the landmark packet; with streamed frames it runs in the
     background between frames and the latest report goes out with the next frame. Once the governor falls
     back to the laptop the stream only sends frames and the server scores them.
+    `focus` (the slot session's, for a dose task's camera) turns the robot's own emotion scoring off outside the
+    dose's watch and, for the intake, raises the rate to `intake_fps` (focus()).
     """
 
     def __init__(self, app, robot, engine, *, clock=time.monotonic, run_blocking=asyncio.to_thread,
                  encode=encode_jpeg, stream_encode=encode_stream_jpeg, fps=CAPTURE_FPS,
                  vision_interval=VISION_INTERVAL, emotion=None, emotion_interval=EMOTION_INTERVAL,
-                 max_in_flight=MAX_FRAMES_IN_FLIGHT, camera=None, governor=None):
+                 max_in_flight=MAX_FRAMES_IN_FLIGHT, camera=None, governor=None, intake_fps=INTAKE_FPS):
         self.app, self.robot, self.engine = app, robot, engine
         self.camera = camera if camera is not None else CameraWatchdog(
             getattr(robot, "reopen_camera", _cannot_reopen), getattr(robot, "media_status", _no_media_status),
@@ -134,8 +153,10 @@ class MonitorStream:
         self.max_in_flight = max_in_flight
         self._frames_in_flight = 0
         self.fps = fps
+        self.intake_fps = intake_fps
         self.interval = 1.0 / fps
         self._max_fps: float | None = None   # set_max_fps's cap, None without one
+        self._focus: str | None = None       # focus(): None, "search" or "intake"
         self.vision_interval = vision_interval
         self.session: dict | None = None
         self.latest: dict | None = None
@@ -153,6 +174,10 @@ class MonitorStream:
         self._streaming_since: float | None = None
         self._slow_camera_logged = False
         self._tasks: set = set()
+        self._health_since: float | None = None
+        self._health_round_trips: list[float] = []
+        self._health_bytes = 0
+        self._health_dropped = 0
         # What held the server stream up, for _note_stall.
         self._sent_at: dict = {}         # one key per unanswered request -> when it went out
         self._last_streamed: float | None = None
@@ -163,6 +188,7 @@ class MonitorStream:
 
     # ── the SlotSession-facing interface ─────────────────────────────────
     def attach(self, monitor: dict) -> None:
+        self._note_stream_health(final=True)
         self.session = {"session_id": monitor["session_id"], "generation": monitor["generation"]}
         self.latest = dict(monitor)
         self.latest_at = None
@@ -177,6 +203,7 @@ class MonitorStream:
         self.camera.attach()
 
     def detach(self) -> None:
+        self._note_stream_health(final=True)
         self.session = None
         self.latest = None
         self.latest_at = None
@@ -191,7 +218,35 @@ class MonitorStream:
         camera only tells who is there, at less CPU for the robot and the server), or None: back to the rate this
         stream was made with. Below SERVER_FPS_MIN the slow-camera warning is off: slow on purpose."""
         self._max_fps = fps
-        self.interval = 1.0 / (self.fps if fps is None else min(self.fps, fps))
+        self._set_interval()
+
+    def focus(self, mode: str | None) -> None:
+        """What a dose task's camera is for, from the next frame on (robot app 0.18.3; asked in the 16 Nov 2026 task:
+        "during pill intake run nothing on the robot so it can focus on getting 30 fps, and process it on the laptop"):
+        - "intake" (the dose's own session: the medicine prompt and the watch): frames at up to `intake_fps`, the
+          camera's own rate;
+        - "search" (finding the patient for a dose, the meal question): at the rate this stream was made with;
+        - None: as the stream was made (its rate; emotion on the robot while the governor says so).
+        Under a focus the robot scores no emotion (_robot_rests) except while the dose's emotion window is open (the
+        watch: the slot session's mood.begin() .. end()). The server scores the verified face on the streamed frames
+        itself, but its /monitor/frame never reads the robot's score and nothing feeds the server's own scores back
+        into the dose's evidence: the robot's samples in the watch are the only reading in the dose's summary, which
+        the server turns into family's mood line (dose_report.emotion_note). set_max_fps's cap still applies."""
+        if mode not in FOCUS_MODES:
+            raise ValueError(f"focus must be one of {FOCUS_MODES}")
+        self._focus = mode
+        self._set_interval()
+
+    def _robot_rests(self) -> bool:
+        """A dose task's focus with the dose's emotion window closed (the search, the meal question, the medicine
+        prompt): the robot scores no emotion and the laptop scores the streamed frames. In the watch (the emotion
+        engine's `active`, its begin() .. end()) the robot scores the face as without a focus, governor and all,
+        at most every emotion_interval: those samples are the dose summary's reading."""
+        return self._focus is not None and not getattr(self.emotion, "active", False)
+
+    def _set_interval(self) -> None:
+        rate = self.intake_fps if self._focus == "intake" else self.fps
+        self.interval = 1.0 / (rate if self._max_fps is None else min(rate, self._max_fps))
 
     # ── rates for the heartbeat ──────────────────────────────────────────
     def _rate(self, times: deque) -> float:
@@ -215,13 +270,18 @@ class MonitorStream:
         return self._rate(self._emotion_times)
 
     def emotion_compute(self) -> str | None:
-        """"robot" or "laptop" (multimodal.governor), None when emotion is off."""
-        return self.governor.compute if self.emotion is not None else None
+        """"robot" or "laptop" (multimodal.governor; "laptop" while a focus rests the robot), None when emotion is
+        off."""
+        if self.emotion is None:
+            return None
+        return LAPTOP if self._robot_rests() else self.governor.compute
 
     def emotion_status(self) -> dict | None:
         if self.emotion is None:
             return None
         status = {**self.governor.status(), "fps": self.emotion_fps(), "share": self.governor.share(self.clock())}
+        if self._robot_rests():
+            status.update(compute=LAPTOP, reason=f"dose {self._focus}: the laptop scores the streamed frames")
         branches = getattr(self.emotion, "branches", None)
         if branches is not None:
             status["branches"] = branches
@@ -231,8 +291,9 @@ class MonitorStream:
         return status
 
     def _server_vision(self) -> bool:
-        """Frames go to the server (it computes landmarks, identity and emotion) rather than landmarks."""
-        return self.engine is None or not self.governor.on_robot(self.clock())
+        """Frames go to the server (it computes landmarks, identity and emotion) rather than landmarks: always under a
+        focus (the server scores emotion only on frames it computed the landmarks of)."""
+        return self.engine is None or self._focus is not None or not self.governor.on_robot(self.clock())
 
     # ── pipeline ─────────────────────────────────────────────────────────
     async def run(self, stop: asyncio.Event) -> None:
@@ -258,6 +319,9 @@ class MonitorStream:
     async def step(self) -> None:
         session = self.session
         if session is not None and self._server_vision():
+            if self._health_since is None:
+                self._health_since = self.clock()
+            self._note_stream_health()
             await self._stream_frame(session)
             return
         if session is None or self._landmark_busy:
@@ -312,6 +376,7 @@ class MonitorStream:
             return
         if self._frames_in_flight >= self.max_in_flight:
             self._no_slot += 1
+            self._health_dropped += 1
             if self._sent_at:
                 self._oldest_request = max(self._oldest_request, self.clock() - min(self._sent_at.values()))
             return
@@ -325,6 +390,35 @@ class MonitorStream:
         request = object()
         self._sent_at[request] = self.clock()
         self._spawn(self._send_frame(session, self.frame_seq, captured, jpeg, request))
+
+    def _note_stream_health(self, *, final: bool = False) -> None:
+        """Successful frame answers and JPEG bytes sent in this session's current window (kB = 1000 bytes).
+
+        Round trips belong to the window in which they answer; failed requests still count towards upload.
+        A detached session's late answers cannot enter the next session's counts. p90 is the nearest rank.
+        """
+        if self._health_since is None:
+            return
+        now = self.clock()
+        elapsed = max(0.0, now - self._health_since)
+        if not final and elapsed < STREAM_HEALTH_SECONDS:
+            return
+        if final and (not self._health_round_trips or elapsed < 0.5):
+            self._health_since = None
+            self._health_round_trips.clear()
+            self._health_bytes = self._health_dropped = 0
+            return
+        trips = sorted(self._health_round_trips)
+        count = len(trips)
+        log.info("server stream health: %d frames in %.1f s (%.2f fps answered), round trip median %.3f s / "
+                 "p90 %.3f s / max %.3f s, upload %.2f kB/s, %d dropped for want of a free request slot",
+                 count, elapsed, count / elapsed if elapsed else 0.0,
+                 statistics.median(trips) if trips else 0.0,
+                 trips[math.ceil(count * 0.9) - 1] if trips else 0.0, trips[-1] if trips else 0.0,
+                 self._health_bytes / 1000 / elapsed if elapsed else 0.0, self._health_dropped)
+        self._health_since = None if final else now
+        self._health_round_trips.clear()
+        self._health_bytes = self._health_dropped = 0
 
     def _clear_stall_notes(self) -> None:
         """Start the notes on what holds up the next streamed frame."""
@@ -377,7 +471,8 @@ class MonitorStream:
                 and fps < SERVER_FPS_MIN):
             self._slow_camera_logged = True
             # Reachy Mini daemon 1.11 caps the camera feed it shares with apps at 10 fps (IPC_FPS in
-            # reachy_mini/media/media_server.py); tools/deploy_to_robot.py --camera-ipc-fps 15 lifts it.
+            # reachy_mini/media/media_server.py); tools/deploy_to_robot.py --camera-ipc-fps 15 lifts it. Daemon 1.8.3
+            # has no such cap (INTAKE_FPS): there a slow camera is the camera itself or a starved CPU.
             log.warning("the camera hands this app only %.1f fps; the server records doses only at >= %.0f fps, "
                         "so every dose goes to family confirmation. Check the daemon's IPC_FPS.",
                         fps, SERVER_FPS_MIN)
@@ -385,9 +480,14 @@ class MonitorStream:
     async def _send_frame(self, session, seq: int, captured: float, jpeg: bytes, request: object) -> None:
         report, self._emotion_report = self._emotion_report, None
         extra = {} if report is None else {"emotion": report}
+        sent = self.clock()
+        if self.session is session:
+            self._health_bytes += len(jpeg)
         try:
             response = await self.app.monitor_frame(session["session_id"], session["generation"], seq, captured, jpeg,
                                                     **extra)
+            if self.session is session:
+                self._health_round_trips.append(self.clock() - sent)
             self._landmark_times.append(self.clock())
             self._accept(session, response)
         except BridgeError as exc:
@@ -397,9 +497,12 @@ class MonitorStream:
             self._frames_in_flight -= 1
 
     def _emotion_due(self, captured: float):
-        """The verified face to score now on the robot, or None (nothing verified, not due yet, or the laptop's turn)."""
+        """The verified face to score now on the robot, or None (nothing verified, not due yet, or the laptop's turn:
+        the governor's, or a dose task's focus outside the watch (_robot_rests), which the governor never counts as a
+        missed score)."""
         target = (self.latest or {}).get("target_box")
-        if self.emotion is None or not target or captured - self._last_emotion < self.emotion_interval:
+        if (self.emotion is None or self._robot_rests() or not target
+                or captured - self._last_emotion < self.emotion_interval):
             return None
         if not self.governor.on_robot(captured):
             return None
@@ -506,15 +609,40 @@ class MonitorStream:
 class Runner:
     def __init__(self, *, app, robot, clips, stream, voice=None, speaker=None, language="zh-TW",
                  heartbeat_seconds=HEARTBEAT_SECONDS, tick_seconds=TICK_SECONDS, run_blocking=asyncio.to_thread,
-                 ack=True, gestures=True, mood=None, follow=None, clock=time.monotonic, server_url=None):
+                 ack=True, gestures=True, mood=None, follow=None, clock=time.monotonic, server_url=None, lines=None,
+                 microphone=None, control_key=None, idle_moves=True, chat_follow=None, wake=None, speaker_lead=0.0,
+                 speech_wobble=True):
         self.app, self.robot, self.clips, self.stream, self.voice = app, robot, clips, stream, voice
+        # bridge/wake.py WakeCall (robot app 0.18.6): 小慈 listens for its name while idle, as every heartbeat allows,
+        # and never while a slot, a live chat or a family call runs; None without the spotter
+        self.wake = wake
         self.speaker, self.language, self.mood, self.follow = speaker, language, mood, follow
+        self.speech_wobble = speech_wobble
+        self.chat_follow = chat_follow   # follow.ChatFollower: the gaze follows the face in a chat (0.18.5), or None
+        self.lines = lines   # bridge/lines.py LineCache: Reachy's lines in the live voice, for every slot
+        # bridge/microphone.py MicrophoneSwitch: the Reachy card's microphone switch, at every heartbeat (quick fix 8)
+        self.microphone = microphone
+        # The key POST /api/microphone takes (web.py, quick fix 9), sent with the control address at every heartbeat
+        self.control_key = control_key
         self.ack, self.gestures = ack, gestures   # check-in 「嗯」 and body language (SlotSession)
+        self.idle_moves = idle_moves              # 小慈's small idle movements (SlotSession, bridge/idle.py)
+        # The live chat's speaker lead in seconds (SlotSession -> live.LiveChat, 0.18.8): the settings page's value
+        # from the service; 0 here is the just-in-time speaker of 0.18.7
+        self.speaker_lead = speaker_lead
         self.heartbeat_seconds = heartbeat_seconds
         self.tick_seconds = tick_seconds
         self.run_blocking = run_blocking
         self.clock = clock
+        from medcare_reachy.bridge.wake import PreWake
+        self.prewake = PreWake(robot, run_blocking, clock, listener=voice)
+        if self.wake is not None:
+            self.wake.on_woke = self._prewake
+        self.handoff_at: float | None = None
+        self.handoff_sleep: asyncio.Task | None = None
         self.slot: SlotSession | None = None
+        self.timing_settings = {"medicine_search_seconds": MEDICINE_SEARCH_TIMEOUT,
+                                "medicine_retry_seconds": 10, "chat_rest_seconds": REST_AFTER_SECONDS}
+        self.timings_applied_version = None
         self.stopping = asyncio.Event()
         self.robot_reachable: bool | None = None
         # The server as the heartbeat and the task poll last saw it (server_status(), the settings page). When the
@@ -523,16 +651,95 @@ class Runner:
         self.server_ok_at: float | None = None     # when the server last answered a heartbeat or a task poll (clock)
         self.server_error: str | None = None       # the last failure, e.g. "ConnectTimeout: POST /api/device/heartbeat"
         self.server_fail_since: float | None = None   # when the current streak of failures began; None while reachable
+        self.server_state: str | None = None       # "reachable", "unreachable" or "not_authorised"; None: no answer yet
 
     def request_shutdown(self) -> None:
         """Process exit: leave the task leased so it is resumed (tasks/current) or re-queued on lease expiry."""
         self.stopping.set()
+        self._sync_wake()
         if self.slot:
             self.slot.stop("bridge_shutdown", abort=False)
 
+    # ── the wake call (bridge/wake.py) ───────────────────────────────────
+    def _wake_busy(self) -> str | None:
+        """Why the robot is not idle for the wake call now, or None: the bridge stopping, a task (a slot, its live
+        chat included) or a family call running, or the listener suspended (the microphone is someone else's).
+        A slot's terminal rest is the sole exception: its final status succeeded and only sleep remains."""
+        if self.stopping.is_set():
+            return "the bridge is stopping"
+        if self.handoff_at is not None or self.handoff_sleep is not None:
+            return "the chat is handing the patient to medicine"
+        if self.slot is not None:
+            if isinstance(self.slot, family_call.CallSession):
+                return "a family call runs"
+            if not getattr(self.slot, "wake_listening", False):
+                return "a task runs"
+        if self.voice is not None and getattr(self.voice, "suspended", False):
+            return "the listener is suspended"
+        return None
+
+    def _prewake(self) -> None:
+        """Only a final woke answer lends one shared motion. During terminal rest it waits for the slot's
+        sleep; a late answer during unfinished work still cannot move the robot."""
+        if self._wake_busy() is None:
+            self.prewake.start(after=self.slot.sleep_move if self.slot is not None else None)
+        else:
+            # No pre-wake means no expiry task owns this buffer. A late answer during a visit cannot retain it.
+            discard = getattr(self.voice, "take_wake_audio", None)
+            if callable(discard):
+                discard()
+
+    def _sync_wake(self) -> None:
+        """Arm or disarm the wake call's ear for the state now (WakeCall.sync); never raises."""
+        if self.wake is None:
+            return
+        try:
+            armed = self.wake.armed
+            self.wake.sync(self._wake_busy())
+            if not armed and self.wake.armed and self.slot is not None:
+                log.info("[WAKE] armed during the wind-down (task %s, sleep move running)", self.slot.status)
+        except Exception:
+            log.exception("[WAKE] arming failed; the wake call stays as it was")
+
+    async def _rest_handoff(self) -> None:
+        """30 Nov 2026 review: a failed/empty lease must not strand the chat's awake pose. Take ownership
+        before yielding, and share one sleep with expiry, stop_all and shutdown. Like SlotSession._sleep_after_task,
+        shield the SDK worker and drain it on cancellation; a new lease waits for this same task before moving.
+        robot.sleep retains its motor-fault refusal. Keep the ear off until rest ends, so no pre-wake can race it.
+        """
+        if self.handoff_sleep is None and self.handoff_at is not None:
+            self.handoff_at = None
+            log.info("handoff expired without a medicine slot; 小慈 lies down now")
+            self.handoff_sleep = asyncio.create_task(self.run_blocking(self.robot.sleep), name="handoff-sleep")
+        move = self.handoff_sleep
+        if move is None:
+            return
+        try:
+            await asyncio.shield(move)
+        except asyncio.CancelledError:
+            await asyncio.shield(move)
+            raise
+        except Exception:
+            log.exception("handoff sleep failed")
+        finally:
+            if move.done() and self.handoff_sleep is move:
+                self.handoff_sleep = None
+                self._sync_wake()
+
+    async def _handoff_loop(self) -> None:
+        """Own the ten-second deadline even while tasks/next long-polls, returns 204, or retries a dead server.
+        A leased slot takes motion ownership atomically; its ordinary wake/sleep needs no extra rest beforehand.
+        """
+        while not self.stopping.is_set():
+            if (self.slot is None and self.handoff_at is not None
+                    and self.clock() - self.handoff_at >= HANDOFF_SECONDS):
+                await self._rest_handoff()
+            await self._pause(TICK_SECONDS)
+
     async def run(self) -> None:
         loops = [asyncio.create_task(self.stream.run(self.stopping)),
-                 asyncio.create_task(self._heartbeat_loop())]
+                 asyncio.create_task(self._heartbeat_loop()),
+                 asyncio.create_task(self._handoff_loop())]
         tasks = asyncio.create_task(self._task_loop())
         stopping = asyncio.create_task(self.stopping.wait())
         try:
@@ -547,9 +754,16 @@ class Runner:
         finally:
             stopping.cancel()
             self.stopping.set()
+            if not tasks.done():
+                tasks.cancel()
+                await asyncio.gather(tasks, return_exceptions=True)
             for loop in loops:
                 loop.cancel()
             await asyncio.gather(*loops, return_exceptions=True)
+            await self._rest_handoff()
+            if self.wake is not None:
+                await self.wake.close()   # no listening for the name, and a wake request still under way given up
+            await self.prewake.close()
 
     async def _task_loop(self) -> None:
         # Restart recovery: a task this device already holds comes first. The same applies after
@@ -564,7 +778,7 @@ class Runner:
                 else:
                     task = await self.app.tasks_next(TASK_WAIT)
             except NotAuthorised as exc:
-                self._server_ok()   # the server answered: it is the key that is wrong, not the address
+                self._server_refused(_failure(exc, request))   # the server answered, but not to this robot's key
                 log.error("device token rejected (%s); pair the robot again or restore consent", exc.detail)
                 await self._pause(60)
                 continue
@@ -588,9 +802,9 @@ class Runner:
     def _server_ok(self) -> None:
         """A heartbeat or a task poll the server answered: one INFO line at the first, and after every streak of
         failures."""
-        if self.server_ok_at is None or self.server_fail_since is not None:
+        if self.server_ok_at is None or self.server_state != "reachable":
             log.info("[STARTUP] server: reachable at %s", self.server_url)
-        self.server_ok_at, self.server_fail_since = self.clock(), None
+        self.server_ok_at, self.server_fail_since, self.server_state = self.clock(), None, "reachable"
 
     def _server_failed(self, exc: BridgeError, request: str) -> None:
         """A heartbeat or a task poll that failed: one WARNING when a streak begins, not every 10 s (the loops' own
@@ -599,12 +813,25 @@ class Runner:
         if self.server_fail_since is None:
             self.server_fail_since = self.clock()
             log.warning("[STARTUP] server: cannot reach %s (%s)", self.server_url, self.server_error)
+        self.server_state = "unreachable"
+
+    def _server_refused(self, error: str) -> None:
+        """A heartbeat or a task poll the server answered 401/403 (NotAuthorised), or a heartbeat answered stop_all:
+        it answers, but not to this robot's key (another computer's server, a revoked key, withdrawn consent), so it
+        never leases this robot a task. Not reachable (issue 6 of the resilience audit, 19 Oct 2026: another computer's
+        server answered 401 for 24 min while the status page said reachable). One WARNING when it begins."""
+        self.server_error = error
+        if self.server_state != "not_authorised":
+            log.warning("[STARTUP] server: %s refuses this robot's key (%s)", self.server_url, self.server_error)
+        self.server_fail_since, self.server_state = None, "not_authorised"
 
     def server_status(self) -> dict:
-        """For the settings page (service.status()): whether the server answers, and since or for how long."""
+        """For the settings page (service.status()): whether the server answers this robot (`state`, `reachable`),
+        and since or for how long."""
         now = self.clock()
         return {"url": self.server_url,
-                "reachable": self.server_ok_at is not None and self.server_fail_since is None,
+                "state": self.server_state,
+                "reachable": self.server_state == "reachable",
                 "last_ok_seconds_ago": None if self.server_ok_at is None else round(now - self.server_ok_at, 1),
                 "unreachable_for_seconds": (None if self.server_fail_since is None
                                             else round(now - self.server_fail_since, 1)),
@@ -612,11 +839,31 @@ class Runner:
 
     async def run_slot(self, task: dict) -> SlotSession:
         log.info("task %s (%s): %d dose(s)", task.get("task_id"), task.get("reason"), len(task.get("doses", [])))
+        if not (task.get("wake") is True and task.get("reason") == "checkin"):
+            discard = getattr(self.voice, "take_wake_audio", None)
+            if callable(discard):
+                discard()
+        prewake = None if task.get("reason") == "family_call" else await self.prewake.take()
+        if self.handoff_sleep is not None:
+            await self._rest_handoff()   # expiry already owns the SDK; never wake against its sleeping worker
+        # Consume once, even for an unrelated task. The payload alone never proves the robot stayed awake.
+        # 29 Nov 2026: preserve the pose across task polling without letting the wind-down ear start a pre-wake.
+        handoff = self.handoff_at is not None and 0 <= self.clock() - self.handoff_at <= HANDOFF_SECONDS
+        inherited = self.handoff_at
+        if task.get("reason") == "family_call":
+            return await self.run_call(task)
         slot = SlotSession(task, app=self.app, robot=self.robot, clips=self.clips, stream=self.stream,
                            voice=self.voice, speaker=self.speaker, language=self.language,
                            run_blocking=self.run_blocking, ack=self.ack, gestures=self.gestures, mood=self.mood,
-                           follow=self.follow)
+                           follow=self.follow, lines=self.lines, idle_moves=self.idle_moves,
+                           chat_follow=self.chat_follow, speaker_lead=self.speaker_lead,
+                           speech_wobble=self.speech_wobble,
+                           prewake=prewake, handoff=handoff)
+        slot.chat_rest_seconds = self.timing_settings["chat_rest_seconds"]
         self.slot = slot
+        self.handoff_at = None   # no await between transferring the pose and making the new owner visible
+        slot.on_wind_down = self._sync_wake
+        self._sync_wake()   # a task runs: no listening for the name (a wake task's own chat included)
         if self.stopping.is_set():
             slot.stop("bridge_shutdown", abort=False)
         try:
@@ -629,8 +876,50 @@ class Runner:
             await slot.tick()
             raise
         finally:
+            if slot.done and slot.result == "completed" and getattr(slot, "ended_awake", False):
+                self.handoff_at = self.clock()
+            elif inherited is not None and not getattr(slot, "pose_owned", False):
+                # A stale wake lease, for example, deliberately never moves. It cannot discard an inherited pose.
+                self.handoff_at = inherited
+                await self._rest_handoff()
+            if self.stopping.is_set():
+                await self._rest_handoff()
             self.slot = None
+            self._sync_wake()   # idle again: the name is listened for again while the last heartbeat allows it
         return slot
+
+    async def run_call(self, task: dict) -> "family_call.CallSession":
+        """A family call (bridge/call.py) in place of a dose session: it holds the robot until the call ends. The
+        heartbeat's stop_all and microphone reach it as they reach a slot (self.slot). From 0.18.6 the speech listener
+        is suspended for the call, as for a live chat: the call's microphone loop is the one reader (two would each get
+        part of the sound), and the wake call never spots a name in the call's audio."""
+        prewake = await self.prewake.take()
+        if self.handoff_sleep is not None:
+            await self._rest_handoff()
+        session = family_call.CallSession(task, app=self.app, robot=self.robot, language=self.language,
+                                          run_blocking=self.run_blocking, prewake=prewake)
+        self.slot = session
+        self._sync_wake()
+        if self.stopping.is_set():
+            session.stop("bridge_shutdown")
+        ran = False
+        try:
+            if self.voice is not None:
+                await self.run_blocking(self.voice.suspend)
+            ran = True
+            self.handoff_at = None   # CallSession.run always owns wake and its finally always sleeps
+            await session.run()
+        except asyncio.CancelledError:
+            session.stop("bridge_shutdown")
+            raise
+        finally:
+            if not ran:
+                await self._rest_handoff()
+            if self.voice is not None:
+                self.voice.resume()
+            self.slot = None
+            self._sync_wake()
+        return session
 
     async def heartbeat_once(self) -> dict | None:
         first = self.robot_reachable is None
@@ -645,22 +934,46 @@ class Runner:
             # A camera recovery the daemon refused leaves this app's media released, the speaker and the microphone
             # with it, and outside a stalled session nothing else asks for it back (restore_media never raises).
             await self.run_blocking(self.robot.restore_media)
+        microphone = self.microphone
+        # The daemon's microphone volume, null when it could not be read within microphone.DAEMON_TIMEOUT (2 s).
+        volume = None if microphone is None else await microphone.read()
         payload = {"robot_reachable": self.robot_reachable, "landmark_fps": self.stream.landmark_fps(),
                    "vision_fps": self.stream.vision_fps(), "bridge_version": __version__,
                    "missing_clips": self.clips.missing_count,
-                   "companion": bool(self.slot is not None and getattr(self.slot, "companion_since", None) is not None)}
+                   # What this app can do beyond its version line: the server queues family calls only for a robot
+                   # that says it takes them, and answers wake_call only to one that announces it (0.18.6: only
+                   # while the spotter is usable, WakeCall.features)
+                   "features": [*LIVE_FEATURES, family_call.FEATURE,
+                                *(self.wake.features() if self.wake is not None else ())],
+                   "companion": bool(self.slot is not None and getattr(self.slot, "companion_since", None) is not None),
+                   "microphone_volume": volume}
+        if self.timings_applied_version is not None:
+            payload["timings_applied_version"] = self.timings_applied_version
         compute = getattr(self.stream, "emotion_compute", lambda: None)()
         if compute is not None:   # the server ignores fields it doesn't know yet
             payload.update({"emotion_compute": compute, "emotion_fps": self.stream.emotion_fps()})
+        control = await self._control()
+        if control is not None:   # where the server calls POST /api/microphone (the card's button), and the key
+            payload["control"] = control
         try:
             response = await self.app.heartbeat(payload, camera=self.stream.camera.snapshot())
-        except NotAuthorised:
+        except NotAuthorised as exc:
+            self._server_refused(_failure(exc, "POST /api/device/heartbeat"))
             response = {"stop_all": True, "microphone": False}   # revoked device or withdrawn consent
         except BridgeError as exc:
             self._server_failed(exc, "POST /api/device/heartbeat")
             log.warning("heartbeat failed: %s", exc)
+            self._sync_wake()   # no new answer: the last one ages (WAKE_FRESH_SECONDS), and then nothing listens
             return None
-        self._server_ok()
+        else:
+            if response.get("stop_all"):
+                # The server answers the heartbeat 200 with stop_all only for a revoked device or withdrawn consent,
+                # where tasks/next answers 401/403: not authorised too, or each heartbeat would undo the task poll's.
+                self._server_refused("stop_all: POST /api/device/heartbeat")
+            else:
+                self._server_ok()
+        if not response.get("stop_all"):
+            self._apply_timings(response.get("timing_settings"))
         if response.get("stop_all") and self.slot:
             log.warning("stop_all from app: stopping the current slot")
             self.slot.stop("stop_all")
@@ -669,8 +982,50 @@ class Runner:
             self.slot.task["microphone"] = bool(response["microphone"])
         if response.get("task_due") and self.slot:
             # Medicine first (spec 2026-10-12 companion 4.5): a companion session ends for a medicine task now due.
-            self.slot.medicine_due()
+            self.slot.medicine_due(handoff=bool(response.get("task_due_handoff")))
+        if self.wake is not None:
+            # The wake call (0.18.6): wake_call from every answer, idle or not (missing, false or stop_all: no
+            # listening), applied within this beat
+            self.wake.heartbeat(response)
+            self._sync_wake()
+            if self.slot is not None and response.get("wake_call") is False:
+                ended = getattr(self.slot, "wake_call_off", None)   # a wake chat's waiver ends with the switch
+                if callable(ended):
+                    ended()
+        if response.get("stop_all") and self.slot is None:
+            await self._rest_handoff()
+        muted = response.get("mic_muted")
+        if microphone is not None and isinstance(muted, bool):
+            # The Reachy card's microphone switch: volume 0 while it is off (an older server sends no mic_muted).
+            await microphone.apply(muted, volume)
         return response
+
+    def _apply_timings(self, settings) -> None:
+        # 30 Nov 2026: heartbeat delivers settings, never code. A running medicine visit keeps its own clock.
+        settings = settings if isinstance(settings, dict) else {}
+        limits = {"medicine_search_seconds": (MEDICINE_SEARCH_TIMEOUT, 10, 300),
+                  "medicine_retry_seconds": (10, 5, 600), "chat_rest_seconds": (REST_AFTER_SECONDS, 30, 3600)}
+        values = {key: timing_seconds(settings.get(key), *bounds) for key, bounds in limits.items()}
+        version = settings.get("version")
+        valid = all(type(settings.get(key)) is int and low <= settings[key] <= high
+                    for key, (_, low, high) in limits.items())
+        version = version if valid and isinstance(version, str) and 0 < len(version) <= 80 else None
+        if values != self.timing_settings or version != self.timings_applied_version:
+            log.info("timings applied: %s -> %s (version %s)", self.timing_settings, values, version)
+        self.timing_settings, self.timings_applied_version = values, version
+        if isinstance(self.slot, SlotSession):
+            self.slot.chat_rest_seconds = values["chat_rest_seconds"]
+
+    async def _control(self) -> dict | None:
+        """The heartbeat's `control`: {"url", "key"}, found again at every heartbeat (the robot's address can change
+        with the network), or None without a key or an address found within CONTROL_URL_TIMEOUT."""
+        if not self.control_key:
+            return None
+        try:
+            url = await asyncio.wait_for(self.run_blocking(control_url, self.server_url), CONTROL_URL_TIMEOUT)
+        except Exception:   # asyncio.TimeoutError; control_url itself never raises
+            url = None
+        return None if url is None else {"url": url, "key": self.control_key}
 
     async def _heartbeat_loop(self) -> None:
         while not self.stopping.is_set():

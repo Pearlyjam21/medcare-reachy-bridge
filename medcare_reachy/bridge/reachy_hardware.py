@@ -52,6 +52,53 @@ class HardwareError(RuntimeError):
     """Reachy's hardware did not do what was asked (the camera gave no frame, an unknown emote, the worker is busy)."""
 
 
+def _goto(robot, *, yaw: float = 0.0, pitch: float = 0.0, roll: float = 0.0,
+          antennas: tuple[float, float] = (0.0, 0.0), duration: float = 0.45, z_mm: float = 0.0) -> None:
+    clamp = lambda value, limit: max(-limit, min(limit, float(value)))   # noqa: E731
+    pose = head_pose(clamp(yaw, HEAD_LIMIT_DEG), clamp(pitch, HEAD_LIMIT_DEG), clamp(roll, HEAD_LIMIT_DEG))
+    pose[2, 3] = clamp(z_mm, Z_LIMIT_MM) / 1000
+    robot.goto(pose, (clamp(antennas[0], ANTENNA_LIMIT_DEG), clamp(antennas[1], ANTENNA_LIMIT_DEG)), duration)
+
+
+def run_emote(robot, preset: str) -> None:
+    """One EMOTE_PRESETS choreography on `robot` (the facade's goto and hold_head), blocking: each goto blocks for
+    its duration, and it ends in the neutral pose with hold_head(), so the check-in gestures may start again. The
+    motion worker runs it for the GPT-Live agent; the dose flow runs it for its cheer once family confirmed a dose
+    (bridge/session.py, outside any live chat). From 0.18.5 a goto that fails (a motor error) ends it without the
+    hold_head: the error goes on to the caller and the head is never moved again from where the fault left it."""
+    failed = True
+    try:
+        if preset == "applaud_cheer":
+            for _ in range(2):
+                _goto(robot, pitch=-5, antennas=(-32, 32), duration=0.28)
+                _goto(robot, pitch=2, antennas=(24, -24), duration=0.28)
+            _goto(robot, pitch=-4, antennas=(-18, 18), duration=0.38)
+        elif preset == "sympathy_droop_warm":
+            _goto(robot, pitch=11, roll=-5, antennas=(20, -20), duration=0.8)
+            time.sleep(0.15)
+            _goto(robot, pitch=8, roll=3, antennas=(16, -16), duration=0.7)
+        elif preset == "curious_tilt":
+            _goto(robot, yaw=9, roll=9, pitch=-2, antennas=(-20, 8), duration=0.55)
+            time.sleep(0.2)
+        elif preset == "alert_attention":
+            _goto(robot, pitch=-8, z_mm=4, antennas=(-35, 35), duration=0.35)
+            time.sleep(0.15)
+            _goto(robot, pitch=-4, antennas=(-28, 28), duration=0.4)
+        elif preset == "listening_attentive":
+            _goto(robot, yaw=4, roll=3, antennas=(-13, 13), duration=0.5)
+            time.sleep(0.3)
+        elif preset == "calming_sway":
+            _goto(robot, yaw=-7, roll=-4, antennas=(-10, 10), duration=0.75)
+            _goto(robot, yaw=7, roll=4, antennas=(-10, 10), duration=0.9)
+            _goto(robot, yaw=-4, roll=-2, antennas=(-8, 8), duration=0.75)
+        failed = False
+    finally:
+        if failed:
+            log.warning("the %s emote failed: the head stays where it is (no hold_head after a motor error)", preset)
+        else:
+            robot.hold_head()
+
+
 @dataclass
 class CapturedFrame:
     """One BGR camera frame (640x480, media.crop_4_3) with when it was taken (time.monotonic) and its size."""
@@ -193,43 +240,9 @@ class ReachyMiniHardware:
             await asyncio.sleep(0.02)
         return True
 
-    def _goto(self, *, yaw: float = 0.0, pitch: float = 0.0, roll: float = 0.0,
-              antennas: tuple[float, float] = (0.0, 0.0), duration: float = 0.45, z_mm: float = 0.0) -> None:
-        clamp = lambda value, limit: max(-limit, min(limit, float(value)))   # noqa: E731
-        pose = head_pose(clamp(yaw, HEAD_LIMIT_DEG), clamp(pitch, HEAD_LIMIT_DEG), clamp(roll, HEAD_LIMIT_DEG))
-        pose[2, 3] = clamp(z_mm, Z_LIMIT_MM) / 1000
-        self.robot.goto(pose, (clamp(antennas[0], ANTENNA_LIMIT_DEG), clamp(antennas[1], ANTENNA_LIMIT_DEG)),
-                        duration)
-
     def _run_emote_sync(self, preset: str) -> None:
-        """One preset's choreography on the motion worker (each goto blocks for its duration); it ends in the
-        neutral pose with hold_head(), so the check-in gestures may start again."""
-        try:
-            if preset == "applaud_cheer":
-                for _ in range(2):
-                    self._goto(pitch=-5, antennas=(-32, 32), duration=0.28)
-                    self._goto(pitch=2, antennas=(24, -24), duration=0.28)
-                self._goto(pitch=-4, antennas=(-18, 18), duration=0.38)
-            elif preset == "sympathy_droop_warm":
-                self._goto(pitch=11, roll=-5, antennas=(20, -20), duration=0.8)
-                time.sleep(0.15)
-                self._goto(pitch=8, roll=3, antennas=(16, -16), duration=0.7)
-            elif preset == "curious_tilt":
-                self._goto(yaw=9, roll=9, pitch=-2, antennas=(-20, 8), duration=0.55)
-                time.sleep(0.2)
-            elif preset == "alert_attention":
-                self._goto(pitch=-8, z_mm=4, antennas=(-35, 35), duration=0.35)
-                time.sleep(0.15)
-                self._goto(pitch=-4, antennas=(-28, 28), duration=0.4)
-            elif preset == "listening_attentive":
-                self._goto(yaw=4, roll=3, antennas=(-13, 13), duration=0.5)
-                time.sleep(0.3)
-            elif preset == "calming_sway":
-                self._goto(yaw=-7, roll=-4, antennas=(-10, 10), duration=0.75)
-                self._goto(yaw=7, roll=4, antennas=(-10, 10), duration=0.9)
-                self._goto(yaw=-4, roll=-2, antennas=(-8, 8), duration=0.75)
-        finally:
-            self.robot.hold_head()
+        """One preset's choreography on the motion worker (run_emote)."""
+        run_emote(self.robot, preset)
 
     # ── recorded moves: dances and emotion moves (media.MOVE_LIBRARIES) ──
     async def moves(self, library: str) -> dict[str, str]:

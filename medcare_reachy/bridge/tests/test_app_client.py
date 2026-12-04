@@ -330,3 +330,231 @@ def test_the_live_chat_websocket_carries_the_robot_key():
     client = make_client(lambda request: httpx.Response(204))
     assert client.auth_header() == {"Authorization": "Bearer rdv1.token"}
     run(client.aclose())
+
+
+# ── family's answer (the quick fixes of 19 Oct 2026: GET /tasks/{id}/confirmation) ──
+ANSWER = {"confirmation_id": "8f0c2c4e-1d2b-4c11-9a51-2f3d4e5a6b7c", "status": "denied", "intk_ids": [11],
+          "created_at": "2026-10-19T06:00:00+00:00", "resolved_at": "2026-10-19T06:01:10+00:00"}
+
+
+def test_family_answer_reads_the_request_its_id_names_else_the_tasks_newest():
+    seen = []
+
+    def handler(request):
+        seen.append((request.method, request.url.path, dict(request.url.params)))
+        return httpx.Response(200, json=ANSWER if request.url.params.get("id") else {"status": "none"})
+
+    async def scenario():
+        async with make_client(handler) as client:
+            return (await client.family_answer("t1", ANSWER["confirmation_id"]), await client.family_answer("t1"))
+
+    assert run(scenario()) == (ANSWER, {"status": "none"})
+    assert seen == [("GET", "/api/device/tasks/t1/confirmation", {"id": ANSWER["confirmation_id"]}),
+                    ("GET", "/api/device/tasks/t1/confirmation", {})]
+
+
+@pytest.mark.parametrize("status", [401, 403])
+def test_family_answer_raises_not_authorised_so_the_robot_fails_closed(status):
+    def handler(request):
+        return httpx.Response(status, json={"detail": "Device revoked"})
+
+    async def scenario():
+        async with make_client(handler) as client:
+            await client.family_answer("t1", "c1")
+
+    with pytest.raises(NotAuthorised):
+        run(scenario())
+
+
+@pytest.mark.parametrize("failure", ["connect", "timeout", 404, 409, 422, 500, 503, "not json", "a list"])
+def test_family_answer_never_raises_and_never_starts_an_outage(failure):
+    # A 404 must never reach the session: tick() reads a 404 as the task gone and shuts the slot down.
+    def handler(request):
+        if failure == "connect":
+            raise httpx.ConnectError("refused", request=request)
+        if failure == "timeout":
+            raise httpx.ReadTimeout("slow", request=request)
+        if failure == "not json":
+            return httpx.Response(200, content=b"<html>", headers={"content-type": "text/html"})
+        if failure == "a list":
+            return httpx.Response(200, json=[ANSWER])
+        return httpx.Response(failure, json={"detail": "Task not found"})
+
+    async def scenario():
+        async with make_client(handler) as client:
+            answer = await client.family_answer("t1", "c1")
+            return answer, client.unreachable_since
+
+    assert run(scenario()) == (None, None)
+
+
+# ── a sentence in the live voice (GET /clips/speech/{key}) ──
+def test_speech_clip_fetches_the_wav_its_key_names():
+    seen = []
+
+    def handler(request):
+        seen.append((request.url.raw_path.decode(), dict(request.url.params)))
+        return httpx.Response(200, content=b"RIFF....WAVE")
+
+    async def scenario():
+        async with make_client(handler) as client:
+            return await client.speech_clip("ab12/../x", "zh-TW")
+
+    assert run(scenario()) == b"RIFF....WAVE"
+    assert seen == [("/api/device/clips/speech/ab12%2F..%2Fx?language=zh-TW", {"language": "zh-TW"})]
+
+
+@pytest.mark.parametrize("failure", ["connect", "timeout", 404, 401, 500, 503, "empty"])
+def test_speech_clip_never_raises_and_never_starts_an_outage(failure):
+    def handler(request):
+        if failure == "connect":
+            raise httpx.ConnectError("refused", request=request)
+        if failure == "timeout":
+            raise httpx.ReadTimeout("slow", request=request)
+        if failure == "empty":
+            return httpx.Response(200, content=b"")
+        return httpx.Response(failure, json={"detail": "No clip for this text"})
+
+    async def scenario():
+        async with make_client(handler) as client:
+            return await client.speech_clip("k1", "zh-TW"), client.unreachable_since
+
+    assert run(scenario()) == (None, None)
+
+
+def test_a_refusal_carries_its_clip():
+    def handler(request):
+        return httpx.Response(409, json={"detail": "dose_too_soon", "intk_id": 7, "speech_text": "请先不要再吃。",
+                                         "clip": {"id": "speech", "key": "k7"}})
+
+    async def scenario():
+        async with make_client(handler) as client:
+            await client.monitor_start("dose", 7, "t1")
+
+    with pytest.raises(DoseRefused) as info:
+        run(scenario())
+    assert info.value.clip == {"id": "speech", "key": "k7"}
+    assert DoseRefused(status=409, detail="dose_too_soon", body={"clip": "k7"}).clip is None
+
+
+# ── the 「我吃完了」 listener's speech-to-text on the server (POST /api/device/stt, CONTRACT2 of 19 Oct 2026) ──
+def test_stt_posts_the_raw_pcm16_with_its_language_and_answers_the_text():
+    seen = []
+
+    def handler(request):
+        seen.append((request.method, request.url.raw_path.decode(), request.headers["content-type"],
+                     request.headers["authorization"], request.content))
+        return httpx.Response(200, json={"text": " 我吃完了 ", "model": "gpt-4o-mini-transcribe", "ms": 640})
+
+    async def scenario():
+        async with make_client(handler) as client:
+            return await client.stt(b"\x01\x00\xff\x7f", "zh-TW"), client.unreachable_since
+
+    assert run(scenario()) == ("我吃完了", None)
+    assert seen == [("POST", "/api/device/stt?language=zh-TW", "application/octet-stream", "Bearer rdv1.token",
+                     b"\x01\x00\xff\x7f")]
+
+
+def test_stt_with_nothing_heard_answers_an_empty_text():
+    async def scenario():
+        async with make_client(lambda request: httpx.Response(200, json={"text": "", "model": "m", "ms": 3})) as client:
+            return await client.stt(b"\x00\x00" * 3200, "en")
+
+    assert run(scenario()) == ""
+
+
+@pytest.mark.parametrize("failure", ["connect", "timeout", 401, 403, 404, 413, 422, 500, 502, 503, "not json",
+                                     "no text", "a list"])
+def test_stt_never_raises_and_never_starts_an_outage(failure):
+    def handler(request):
+        if failure == "connect":
+            raise httpx.ConnectError("refused", request=request)
+        if failure == "timeout":
+            raise httpx.ReadTimeout("slow", request=request)
+        if failure == "not json":
+            return httpx.Response(200, content=b"<html>", headers={"content-type": "text/html"})
+        if failure == "no text":
+            return httpx.Response(200, json={"model": "m"})
+        if failure == "a list":
+            return httpx.Response(200, json=["我吃完了"])
+        return httpx.Response(failure, json={"detail": "no_cloud_stt" if failure == 404 else "stt_failed"})
+
+    async def scenario():
+        async with make_client(handler) as client:
+            return await client.stt(b"\x00\x00" * 3200, "zh-TW"), client.unreachable_since
+
+    assert run(scenario()) == (None, None)
+
+
+def test_stt_gives_up_after_its_whole_limit(monkeypatch):
+    """At most STT_TIMEOUT in all (the contract's 8 s), however the server answers: then the local Whisper."""
+    from medcare_reachy.bridge import app_client as app_client_module
+
+    assert app_client_module.STT_TIMEOUT == 8.0
+    monkeypatch.setattr(app_client_module, "STT_TIMEOUT", 0.05)
+
+    async def slow(request):
+        await asyncio.sleep(5)
+        return httpx.Response(200, json={"text": "我吃完了"})
+
+    async def scenario():
+        async with make_client(slow) as client:
+            started = asyncio.get_running_loop().time()
+            answer = await client.stt(b"\x00\x00" * 3200, "zh-TW")
+            return answer, asyncio.get_running_loop().time() - started
+
+    answer, took = run(scenario())
+    assert answer is None and took < 2.0
+
+
+@pytest.mark.parametrize("failure", ["connect", "timeout", "whole limit"])
+def test_after_a_timeout_or_no_connection_the_cloud_is_skipped_for_a_minute(monkeypatch, caplog, failure):
+    """A server or OpenAI that timed out, or no connection, would cost every segment up to STT_TIMEOUT before the
+    local Whisper: for STT_BACKOFF_SECONDS the listener's segments go to the local Whisper at once (one WARNING)."""
+    from medcare_reachy.bridge import app_client as app_client_module
+
+    monkeypatch.setattr(app_client_module, "STT_TIMEOUT", 0.05)
+    clock, calls = Clock(), []
+
+    async def handler(request):
+        calls.append(clock.t)
+        if len(calls) == 1:
+            if failure == "connect":
+                raise httpx.ConnectError("refused", request=request)
+            if failure == "timeout":
+                raise httpx.ReadTimeout("slow", request=request)
+            await asyncio.sleep(5)
+        return httpx.Response(200, json={"text": "我吃完了"})
+
+    async def scenario():
+        async with make_client(handler, clock) as client:
+            answers = [await client.stt(b"\x00\x00" * 3200, "zh-TW")]
+            clock.t += app_client_module.STT_BACKOFF_SECONDS - 1
+            answers.append(await client.stt(b"\x00\x00" * 3200, "zh-TW"))   # skipped: no request
+            clock.t += 1
+            answers.append(await client.stt(b"\x00\x00" * 3200, "zh-TW"))
+            return answers, client.unreachable_since
+
+    caplog.set_level("INFO", logger="medcare_reachy.bridge.app_client")
+    assert run(scenario()) == ([None, None, "我吃完了"], None)
+    assert calls == [100.0, 160.0]
+    assert [record.levelname for record in caplog.records if record.name == app_client_module.__name__] == ["WARNING"]
+    assert app_client_module.STT_BACKOFF_SECONDS == 60.0
+
+
+@pytest.mark.parametrize("status", [404, 502])
+def test_a_quick_refusal_never_skips_the_cloud(status):
+    """A 404 (no live voice, no microphone consent) or a 502 answers at once: the next segment asks again."""
+    calls = []
+
+    def handler(request):
+        calls.append(1)
+        if len(calls) == 1:
+            return httpx.Response(status, json={"detail": "no_cloud_stt" if status == 404 else "stt_failed"})
+        return httpx.Response(200, json={"text": "我吃完了"})
+
+    async def scenario():
+        async with make_client(handler) as client:
+            return [await client.stt(b"\x00\x00" * 3200, "zh-TW") for _ in range(2)]
+
+    assert run(scenario()) == [None, "我吃完了"] and len(calls) == 2

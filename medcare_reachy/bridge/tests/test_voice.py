@@ -1,5 +1,6 @@
 """DoneListener: phrase matching, audio conversion, and the listening thread with fake speech models."""
 
+import logging
 import threading
 import time
 import types
@@ -8,8 +9,8 @@ import numpy as np
 import pytest
 
 from medcare_reachy.bridge.voice import (
-    DONE_MUTE_TAIL_SECONDS, ECHO_WINDOW, MIN_SILENCE_SECONDS, MIN_SPEECH_SECONDS, MUTE_TAIL_SECONDS, SAMPLE_RATE,
-    STT_FILES, VAD_WINDOW, DoneListener, done_phrase, to_mono_16k, without_ack)
+    DONE_MUTE_TAIL_SECONDS, ECHO_WINDOW, MAX_TURN_WAIT_SECONDS, MIN_SILENCE_SECONDS, MIN_SPEECH_SECONDS,
+    MUTE_TAIL_SECONDS, SAMPLE_RATE, STT_FILES, VAD_WINDOW, DoneListener, done_phrase, to_mono_16k, without_ack)
 
 
 @pytest.mark.parametrize("text,word", [
@@ -57,6 +58,7 @@ class FakeVad:
         self.fed, self.segments, self.resets, self.speech = 0, [], 0, False
         self.count = 0   # windows since the last reset: segments' start counts samples from there, like sherpa-onnx
         self.emit, self.audio = True, []
+        self.flushes = 0
 
     def accept_waveform(self, samples):
         assert len(samples) == VAD_WINDOW
@@ -83,6 +85,14 @@ class FakeVad:
     def reset(self):
         self.resets += 1
         self.count = 0
+
+    def flush(self):
+        """sherpa-onnx's: the speech still going on (the windows fed since the last segment) is cut where it stands."""
+        self.flushes += 1
+        partial = self.count % 4
+        if self.emit and partial:
+            self.segments.append(types.SimpleNamespace(samples=np.zeros(VAD_WINDOW * partial, np.float32),
+                                                       start=(self.count - partial) * VAD_WINDOW))
 
 
 def listener(tmp_path, text="我吃完了"):
@@ -198,7 +208,7 @@ def test_chat_hands_over_as_soon_as_the_last_segment_is_decoded_with_its_timings
         assert text == "我早上去散步了" and clock[0] == pytest.approx(100.3)
         # Speech ended 2 windows (64 ms) before the last sample fed; decoding took 300 ms after that.
         assert metrics == {"speech_ms": 64, "segments": 1, "vad_release_ms": 64, "stt_ms": 300, "stt_last_ms": 300,
-                           "handover_ms": 364, "echo_dropped": 0, "listen_mode": "chat"}
+                           "handover_ms": 364, "echo_dropped": 0, "unseen_dropped": 0, "listen_mode": "chat"}
         assert voice.take_utterance() is None
         assert voice.heard_since(0) is None               # chat words are never treated as "finished"
     finally:
@@ -303,6 +313,73 @@ def test_done_mode_stays_muted_longer_after_reachy_speaks(tmp_path):
         clock[0] = 100.0 + DONE_MUTE_TAIL_SECONDS
         mic.chunks = [np.zeros(VAD_WINDOW * 4, np.float32)]
         assert wait_for(lambda: voice.heard_since(0) == "吃完")
+    finally:
+        voice.stop()
+
+
+def test_done_tells_the_session_each_utterance_the_moment_the_vad_releases_it(tmp_path):
+    """While a dose is watched Whisper Base takes ~12 s on the Pi (19 Oct 2026): the session answers the release
+    with a 「嗯」, before the words are decoded."""
+    decoding = threading.Event()
+    voice, mic, vad, clock = chat_listener(tmp_path, ["我吃完了", "好的"], gates=(decoding,))
+    voice.start()
+    try:
+        voice.set_active(True)                                       # "done"
+        assert voice.heard_pause() is None
+        mic.chunks = [np.zeros(VAD_WINDOW * 4, np.float32)]
+        assert wait_for(lambda: voice.heard_pause() is not None)
+        assert voice.heard_pause() == pytest.approx(100.0 - 2 * VAD_WINDOW / SAMPLE_RATE)
+        assert voice.heard_since(0) is None                          # Whisper is still on it
+        decoding.set()
+        assert wait_for(lambda: voice.heard_since(0) == "吃完")
+        assert voice.heard_pause() == pytest.approx(99.936)          # kept: nothing is handed over in "done"
+        clock[0] = 102.0
+        mic.chunks = [np.zeros(VAD_WINDOW * 4, np.float32)]          # the next utterance replaces it
+        assert wait_for(lambda: voice.heard_pause() != pytest.approx(99.936))
+        assert voice.heard_pause() > 101.5
+        assert voice.take_utterance() is None                        # still never handed over as chat words
+    finally:
+        voice.stop()
+
+
+def test_done_never_reports_reachys_own_mm_as_an_utterance(tmp_path):
+    voice, mic, vad, clock = chat_listener(tmp_path, ["我吃完了", "嗯", "好的"])
+    voice.start()
+    try:
+        voice.set_active(True)
+        mic.chunks = [np.zeros(VAD_WINDOW * 4, np.float32)]
+        assert wait_for(lambda: voice.heard_since(0) == "吃完")
+        first = voice.heard_pause()
+        voice.note_ack(0.4)                                          # Reachy says 「嗯」 at 100 s
+        clock[0] = 100.5
+        mic.chunks = [np.zeros(VAD_WINDOW * 4, np.float32)]          # speech from 100.372 s: its echo?
+        assert wait_for(lambda: vad.fed == 8 and not vad.segments)
+        time.sleep(0.05)
+        assert voice.heard_pause() == first                          # no 「嗯」 for Reachy's own 「嗯」
+        clock[0] = 101.5
+        mic.chunks = [np.zeros(VAD_WINDOW * 4, np.float32)]          # speech from 101.372 s: after its echo
+        assert wait_for(lambda: voice.heard_pause() != first)
+    finally:
+        voice.stop()
+
+
+def test_done_hides_an_utterance_from_before_reachy_spoke(tmp_path):
+    decoding = threading.Event()
+    voice, mic, vad, clock = chat_listener(tmp_path, ["我吃完了"], gates=(decoding,))
+    voice.start()
+    try:
+        voice.set_active(True)
+        mic.chunks = [np.zeros(VAD_WINDOW * 4, np.float32)]
+        assert wait_for(lambda: voice.heard_pause() is not None)
+        voice.hold()                                                 # Reachy speaks before the session answered
+        assert voice.heard_pause() is None                           # never a 「嗯」 while it speaks ...
+        clock[0] = 103.0
+        voice.release()
+        assert voice.heard_pause() is None                           # ... nor after it for words said before
+        clock[0] = 103.0 + DONE_MUTE_TAIL_SECONDS                    # listening again when Whisper is done
+        decoding.set()
+        assert wait_for(lambda: voice.heard_since(0) == "吃完")       # the claim itself still counts
+        assert voice.heard_pause() is None
     finally:
         voice.stop()
 
@@ -613,6 +690,233 @@ def test_switching_mode_forgets_what_was_heard(tmp_path):
         time.sleep(0.05)
         voice.set_active(True, mode="done")
         assert voice.take_utterance() is None
+    finally:
+        voice.stop()
+
+
+# ── 0.18.4: the session's gate (accept_segment) and the turn cap (MAX_TURN_WAIT_SECONDS) ──
+def test_a_segment_from_nobody_in_view_gets_no_mm_and_no_decode_and_counts_in_the_next_turn(tmp_path, caplog):
+    voice, mic, vad, texts = listener(tmp_path, text="我早上去散步了")
+    asked, seen = [], [False]
+    voice.accept_segment = lambda began, ended, mode: asked.append((began, ended, mode)) or seen[0]
+    voice.start()
+    try:
+        voice.set_active(True, mode="chat")
+        with caplog.at_level(logging.INFO, logger="medcare_reachy.bridge.voice"):
+            mic.chunks = [np.zeros(VAD_WINDOW * 4, np.float32)]          # a TV, the patient not in view
+            assert wait_for(lambda: vad.fed == 4 and not vad.segments)
+            time.sleep(0.05)
+        assert texts == [] and voice.heard_pause() is None and voice.take_utterance() is None   # no 「嗯」, no decode
+        assert [mode for _, _, mode in asked] == ["chat"]
+        assert asked[0][1] - asked[0][0] == pytest.approx(2 * VAD_WINDOW / SAMPLE_RATE)        # began, ended
+        assert [r.getMessage() for r in caplog.records if "dropped" in r.getMessage()] == [
+            "listener: 0.1 s dropped in chat mode: the patient was not seen near it"]
+        seen[0] = True                                                    # the patient steps into view
+        mic.chunks = [np.zeros(VAD_WINDOW * 4, np.float32)]
+        text, metrics = take_when_ready(voice)
+        assert text == "我早上去散步了" and texts == [2 * VAD_WINDOW] and len(asked) == 2
+        assert metrics["unseen_dropped"] == 1 and "capped" not in metrics
+    finally:
+        voice.stop()
+
+
+@pytest.mark.parametrize("mode", ["done", "meal"])
+def test_a_finished_word_or_meal_answer_from_nobody_in_view_is_never_heard(tmp_path, mode):
+    """A TV's 好了 while a dose is watched (or after the meal question): no claim, no answer, no 「嗯」, neither the
+    server's speech-to-text nor Whisper, and nothing for the emotion engine."""
+    voice, mic, vad, texts = listener(tmp_path, text="好了，我吃過飯了")
+    cloud, segments = [], []
+    voice.cloud_stt = lambda segment, language: cloud.append(len(segment)) or "好了，我吃過飯了"
+    voice.on_segment = lambda *heard: segments.append(heard)
+    voice.accept_segment = lambda began, ended, mode: False
+    voice.start()
+    try:
+        voice.set_active(True, mode=mode)
+        mic.chunks = [np.zeros(VAD_WINDOW * 4, np.float32)]
+        assert wait_for(lambda: vad.fed == 4 and not vad.segments)
+        assert wait_for(lambda: not voice.answer_begun())
+        assert texts == [] and cloud == [] and segments == []
+        assert voice.heard_since(0) is None and voice.heard_pause() is None and voice.meal_heard() is None
+    finally:
+        voice.stop()
+
+
+def test_a_failing_gate_keeps_the_segment(tmp_path, caplog):
+    voice, mic, vad, texts = listener(tmp_path)
+
+    def broken(began, ended, mode):
+        raise RuntimeError("gate broke")
+
+    voice.accept_segment = broken
+    voice.start()
+    try:
+        voice.set_active(True)
+        start = time.monotonic()
+        with caplog.at_level(logging.ERROR, logger="medcare_reachy.bridge.voice"):
+            mic.chunks = [np.zeros(VAD_WINDOW * 4, np.float32)]
+            assert wait_for(lambda: voice.heard_since(start) == "吃完")   # heard as before the gate
+        assert any("segment gate failed" in r.getMessage() for r in caplog.records)
+    finally:
+        voice.stop()
+
+
+def test_chat_hands_over_what_is_decoded_once_the_turn_has_waited_its_longest(tmp_path):
+    """Speech that never pauses (a TV with the patient in view) holds a turn back MAX_TURN_WAIT_SECONDS at most."""
+    voice, mic, vad, clock = chat_listener(tmp_path, ["我早上去散步了", "然后吃了早餐"])
+    voice.start()
+    try:
+        voice.set_active(True, mode="chat")
+        vad.speech = True                                                 # the VAD hears speech go on and on
+        mic.chunks = [np.zeros(VAD_WINDOW * 4, np.float32)]
+        assert wait_for(lambda: voice._segments)                          # the first part is decoded
+        ended = voice._segments[0].ended                                  # 100 s - 64 ms
+        clock[0] = ended + MAX_TURN_WAIT_SECONDS - 0.01
+        assert voice.take_utterance() is None                             # still waiting for the rest
+        clock[0] = ended + MAX_TURN_WAIT_SECONDS
+        text, metrics = voice.take_utterance_with_metrics()
+        assert text == "我早上去散步了" and metrics["capped"] is True
+        assert metrics["handover_ms"] == round(MAX_TURN_WAIT_SECONDS * 1000)
+        vad.speech = False                                                # the rest is the next turn
+        mic.chunks = [np.zeros(VAD_WINDOW * 4, np.float32)]
+        text, metrics = take_when_ready(voice)
+        assert text == "然后吃了早餐" and "capped" not in metrics
+    finally:
+        voice.stop()
+
+
+def test_chat_never_caps_a_turn_while_words_already_cut_are_decoding(tmp_path):
+    """0.18.4 review: a segment the voice detector has already cut is always waited for, however long Whisper takes
+    (13-42 s a segment on the Pi): 「我不想」 and 「活了」, split by a pause, stay one turn for the server's keyword
+    screen, which reads each turn on its own."""
+    first, second = threading.Event(), threading.Event()
+    first.set()
+    voice, mic, vad, clock = chat_listener(tmp_path, ["我不想", "活了"], gates=(first, second))
+    voice.start()
+    try:
+        voice.set_active(True, mode="chat")
+        mic.chunks = [np.zeros(VAD_WINDOW * 8, np.float32)]               # two segments; the second decodes slowly
+        assert wait_for(lambda: voice._segments and not vad.segments)
+        clock[0] = voice._segments[0].ended + 3 * MAX_TURN_WAIT_SECONDS    # long past the cap
+        assert voice.take_utterance() is None                             # the second is still decoding
+        second.set()
+        text, metrics = take_when_ready(voice)
+        assert text == "我不想 活了" and metrics["segments"] == 2 and "capped" not in metrics
+    finally:
+        voice.stop()
+
+
+def capped_turn(voice, mic, vad, clock):
+    """Chat: the VAD hears speech go on and on (a TV, the patient in view); its first part is handed over by
+    MAX_TURN_WAIT_SECONDS while the speech goes on (no segment decoding). Returns that first part's text."""
+    voice.set_active(True, mode="chat")
+    vad.speech = True
+    mic.chunks = [np.zeros(VAD_WINDOW * 4, np.float32)]
+    assert wait_for(lambda: voice._segments and not voice._decoding)
+    clock[0] = voice._segments[0].ended + MAX_TURN_WAIT_SECONDS
+    text, metrics = voice.take_utterance_with_metrics()
+    assert metrics["capped"] is True
+    return text
+
+
+def test_chat_carries_speech_cut_after_the_cap_and_decoded_while_reachy_answers(tmp_path):
+    """0.18.4 review: the speech going on at the cap is cut 1 s later; its decode ends while Reachy answers the first
+    part (hold()). It is the next turn, not dropped as said while Reachy spoke."""
+    first, second = threading.Event(), threading.Event()
+    first.set()
+    voice, mic, vad, clock = chat_listener(tmp_path, ["電視的話", "我不想活了"], gates=(first, second))
+    voice.start()
+    try:
+        assert capped_turn(voice, mic, vad, clock) == "電視的話"
+        clock[0] += 1.0
+        mic.chunks = [np.zeros(VAD_WINDOW * 4, np.float32)]               # the rest is cut 1 s after the cap
+        assert wait_for(lambda: not mic.chunks and not vad.segments)      # ... and decodes slowly
+        voice.hold()                                                      # Reachy answers the first part ...
+        second.set()                                                      # ... while the rest is decoded
+        assert wait_for(lambda: voice._segments and vad.resets == 1)      # kept; then the window is closed
+        vad.speech = False
+        voice.release()
+        clock[0] += MUTE_TAIL_SECONDS
+        text, metrics = take_when_ready(voice)
+        assert text == "我不想活了" and "capped" not in metrics
+    finally:
+        voice.stop()
+
+
+def test_chat_carries_speech_the_voice_detector_had_not_cut_when_reachy_began_to_answer(tmp_path):
+    """0.18.4 review: half of the speech going on is in the VAD, not cut yet, when Reachy begins to answer the capped
+    turn: it is cut there (flush) and is the next turn; what is heard after that (Reachy's own voice) is never fed."""
+    voice, mic, vad, clock = chat_listener(tmp_path, ["電視的話", "我不想活了"])
+    voice.start()
+    try:
+        assert capped_turn(voice, mic, vad, clock) == "電視的話"
+        clock[0] += 1.0
+        mic.chunks = [np.zeros(VAD_WINDOW * 2, np.float32)]               # half of the rest heard, not cut yet
+        assert wait_for(lambda: vad.fed == 6 and not mic.chunks)
+        voice.hold()                                                      # Reachy begins to answer
+        clock[0] += 1.0
+        mic.chunks = [np.full(VAD_WINDOW * 2, 0.5, np.float32)]           # heard after that: Reachy's own voice
+        assert wait_for(lambda: vad.flushes == 1 and vad.resets == 1 and voice._segments)
+        vad.speech = False
+        voice.release()
+        clock[0] += MUTE_TAIL_SECONDS
+        text, metrics = take_when_ready(voice)
+        assert text == "我不想活了" and "capped" not in metrics
+        assert vad.fed == 6 and not any(np.any(window) for window in vad.audio)   # Reachy's voice never reached it
+    finally:
+        voice.stop()
+
+
+def test_chat_carries_what_waited_unread_in_the_microphone_when_reachy_began_to_answer(tmp_path):
+    """0.18.4 review: while the speech going on at the cap decodes, what the patient says next waits unread in the
+    microphone, and Reachy begins to answer. Both are the next turn: the backlog heard before Reachy began is fed and
+    cut there; the audio heard after that (Reachy's own voice) is not fed."""
+    first, second = threading.Event(), threading.Event()
+    first.set()
+    voice, mic, vad, clock = chat_listener(tmp_path, ["電視的話", "我不想", "活了"], gates=(first, second))
+    voice.start()
+    try:
+        assert capped_turn(voice, mic, vad, clock) == "電視的話"
+        clock[0] += 1.0
+        read_at = clock[0]
+        mic.chunks = [np.zeros(VAD_WINDOW * 4, np.float32)]               # the rest is cut after the cap ...
+        assert wait_for(lambda: not mic.chunks and not vad.segments)      # ... and decodes slowly
+        window = VAD_WINDOW / SAMPLE_RATE
+        mic.chunks = [np.zeros(VAD_WINDOW * 4, np.float32)]               # heard in the next 4 windows, unread
+        clock[0] = read_at + 4 * window + 0.005                            # Reachy begins to answer just after
+        voice.hold()
+        mic.chunks.append(np.full(VAD_WINDOW * 4, 0.5, np.float32))       # heard after that: Reachy's own voice
+        clock[0] = read_at + 8 * window + 0.05                             # by now all of it was heard
+        second.set()                                                      # the rest's decode ends while held
+        assert wait_for(lambda: vad.flushes == 1 and vad.resets == 1 and len(voice._segments) == 2)
+        vad.speech = False
+        voice.release()
+        clock[0] += MUTE_TAIL_SECONDS
+        text, metrics = take_when_ready(voice)
+        assert text == "我不想 活了" and metrics["segments"] == 2 and "capped" not in metrics
+        assert vad.fed == 12 and not any(np.any(window) for window in vad.audio)  # Reachy's voice never reached it
+    finally:
+        voice.stop()
+
+
+def test_after_a_turn_that_was_not_capped_speech_while_reachy_answers_is_still_muted(tmp_path):
+    """The carry window is only a capped turn's: words said while Reachy answers an ordinary turn stay muted, as
+    before 0.18.4 (no flush, and what was half heard is forgotten)."""
+    voice, mic, vad, clock = chat_listener(tmp_path, ["我早上去散步了", "电视的声音"])
+    voice.start()
+    try:
+        voice.set_active(True, mode="chat")
+        mic.chunks = [np.zeros(VAD_WINDOW * 4, np.float32)]
+        text, metrics = take_when_ready(voice)
+        assert text == "我早上去散步了" and "capped" not in metrics
+        mic.chunks = [np.zeros(VAD_WINDOW * 2, np.float32)]               # half heard ...
+        assert wait_for(lambda: vad.fed == 6 and not mic.chunks)
+        voice.hold()                                                      # ... when Reachy begins to answer
+        mic.chunks = [np.zeros(VAD_WINDOW * 2, np.float32)]
+        assert wait_for(lambda: vad.resets == 1 and not mic.chunks)
+        voice.release()
+        clock[0] += MUTE_TAIL_SECONDS
+        time.sleep(0.05)
+        assert vad.flushes == 0 and voice.take_utterance() is None
     finally:
         voice.stop()
 

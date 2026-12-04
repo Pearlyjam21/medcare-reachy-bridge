@@ -12,11 +12,12 @@ import pytest
 from medcare_reachy.bridge import live as live_module
 from medcare_reachy.bridge import session as session_module
 from medcare_reachy.bridge.live import LiveChat, LiveOutcome
+from medcare_reachy.bridge.lines import LINE_IDS, LineCache
 from medcare_reachy.bridge.session import (
     CAMERA_LOST_SECONDS, CHECKIN_GREETING, COMPANION_CAPTURE_FPS, MEDICINE_LINE, REST_AFTER_SECONDS, REST_LINE,
-    open_live_chat)
-from medcare_reachy.bridge.tests.fakes import FakeSocket, FakeSpeaker, Harness, dose, make_task
-from medcare_reachy.bridge.tests.test_live import HELP, inline, no_wait, said, until
+    VOICE_SEEN_SECONDS, open_live_chat)
+from medcare_reachy.bridge.tests.fakes import FakeSocket, FakeSpeaker, Harness, dose, make_task, refuse_stat
+from medcare_reachy.bridge.tests.test_live import BrokenLines, HELP, inline, kept_wav, no_wait, said, until
 
 RECORDED = {"event_id": "ev1", "status": "taken"}
 OPENING = "今天感觉怎么样？"   # FakeApp.conversation_start's speech_text: today's chat opened
@@ -40,13 +41,14 @@ def voice_detector(monkeypatch):
 class FakeLiveChat:
     """LiveChat stand-in. run() calls `during()` (what happens while the chat runs), then returns `outcome`, or raises
     it when it is an exception; with `block` it first waits to be cancelled or stopped (`block` seconds of real time,
-    5 for True: a stop that never cancels the chat fails the test, never hangs it). stop(reason, say) records the
-    companion's ending and ends the chat with it."""
+    5 for True: a stop that never cancels the chat fails the test, never hangs it). stop(reason, say, clip) records
+    the companion's ending (and in `clips` the kept copy the session names) and ends the chat with it."""
 
     def __init__(self, outcome=None, during=None, block=False):
         self.outcome = outcome if outcome is not None else LiveOutcome("ended", "goodbye", "c9")
         self.during, self.block = during, block
         self.made, self.models_dirs, self.runs, self.stops, self.cancelled = [], [], [], [], False
+        self.clips = []                   # stop()'s `clip` per call: the kept copy the session names
         self.last_speech_at = None        # LiveChat's: when the robot last heard the patient begin to speak
         self.last_voice_at = None         # LiveChat's: when it last heard the patient speaking
         self.closing = False              # LiveChat's: the ending is decided and what is queued plays out
@@ -58,8 +60,10 @@ class FakeLiveChat:
         self.models_dirs.append(models_dir)
         return self
 
-    def stop(self, reason, say=None):
+    def stop(self, reason, say=None, clip=None, finish_reply=False):
+        self.finish_reply = finish_reply
         self.stops.append((reason, say))
+        self.clips.append(clip)
         self.outcome = LiveOutcome("ended", reason, "c9")
         if self.stopped is not None:
             self.stopped.set()
@@ -112,7 +116,7 @@ def test_a_live_check_in_runs_the_live_chat_and_ends_with_it():
     assert h.voice.handovers == ["suspend", "resume"]
     # The server stored and ended the conversation itself; Reachy's own voice said only the greeting.
     assert not h.app.named("conversation_start") and not h.app.named("conversation_end")
-    assert h.speaker.said == [CHECKIN_GREETING["zh-TW"]]
+    assert h.speaker.synthesised == [CHECKIN_GREETING["zh-TW"]]
     assert h.slot.state == "WIND_DOWN"
     h.run_until(lambda: h.slot.done)
     assert h.slot.result == "completed" and ("monitor_end", "s1") in h.app.calls and h.stream.max_fps is None
@@ -130,7 +134,7 @@ def test_a_dose_tasks_check_in_follows_the_same_rule():
     h.tick()
     assert chat.runs == [("task-1", "zh-TW")] and not h.app.named("conversation_start")
     assert ("monitor_end", "s2") in h.app.calls and h.voice.handovers == ["suspend", "resume"]
-    assert h.slot.state == "POST_SLOT_OBSERVE" and h.voice.active is False
+    assert h.slot.state == "WIND_DOWN" and h.voice.active is False
     assert h.slot.outcomes == {1: "recorded", "live": "ended", "checkin": "silence"}
 
 
@@ -153,7 +157,7 @@ def test_a_live_chat_blocked_for_a_risk_ends_with_the_risk_reason():
     h.tick()
     # The server had Reachy say the help line (`say`, through LiveChat), alerted family and ended the conversation.
     assert h.slot.outcomes == {"live": "ended", "checkin": "risk"} and h.slot.state == "WIND_DOWN"
-    assert not h.app.named("conversation_end") and h.speaker.said == [CHECKIN_GREETING["zh-TW"]]
+    assert not h.app.named("conversation_end") and h.speaker.synthesised == [CHECKIN_GREETING["zh-TW"]]
 
 
 def test_a_fallback_before_the_conversation_existed_opens_todays_chat():
@@ -173,7 +177,7 @@ def test_a_fallback_after_the_chat_started_goes_on_in_the_same_conversation():
     h.app.turn_ids = 4                                  # the turns the live chat stored
     h.tick()
     assert not h.app.named("conversation_start")
-    assert h.speaker.said == [CHECKIN_GREETING["zh-TW"]]   # no second opening line: Reachy simply listens
+    assert h.speaker.synthesised == [CHECKIN_GREETING["zh-TW"]]   # no second opening line: Reachy simply listens
     assert h.slot.chat_id == "c7" and h.voice.active and h.voice.mode == "chat"
     h.voice.speak("我早上去散步了")
     h.tick(1)
@@ -192,10 +196,11 @@ def test_todays_chat_after_a_long_live_chat_counts_from_the_fallback(monkeypatch
     h = checkin_live(chat)
     h.app.turn_ids = 10
 
-    def nine_minutes():
-        h.clock.t += 540.0                              # a long live chat, then GPT-Live closed
+    def long_live_chat():
+        # Exceed the fallback silence limit without exhausting the companion's rest window.
+        h.clock.t += h.slot.chat_rest_seconds - 2 * session_module.CHECKIN_SILENCE
 
-    chat.during = nine_minutes
+    chat.during = long_live_chat
     h.tick()
     assert h.slot.state == "CHECKIN" and h.slot.chat_id == "c7"
     h.tick(24)
@@ -278,11 +283,44 @@ def test_a_live_companion_rests_when_nobody_is_heard_or_seen():
 
     chat.during = patient_leaves
     h.tick()
-    assert chat.stops == [("patient_left", REST_LINE["zh-TW"])] and not chat.cancelled
+    assert chat.stops == [("patient_left", REST_LINE["zh-TW"])] and chat.clips == ["rest"] and not chat.cancelled
     assert h.slot.outcomes == {"live": "ended", "checkin": "patient_left"} and h.slot.state == "WIND_DOWN"
     h.run_until(lambda: h.slot.done)
-    assert "wind_down" not in h.clips.played and h.speaker.said == [CHECKIN_GREETING["zh-TW"]]
+    assert "wind_down" not in h.clips.played and h.speaker.synthesised == [CHECKIN_GREETING["zh-TW"]]
     assert h.stream.max_fps is None and ("monitor_end", "s1") in h.app.calls
+
+
+def test_a_voice_with_nobody_in_view_never_keeps_the_live_companion_awake():
+    """0.18.4: the voice detector's onsets (a TV, people talking nearby) count for the rest rule only within
+    VOICE_SEEN_SECONDS of a verified sighting."""
+    chat = FakeLiveChat(block=True)
+    h = checkin_live(chat)
+
+    def tv_talks():
+        h.see(identity_status="searching")              # nobody in view ...
+        h.clock.t += REST_AFTER_SECONDS - 5
+        chat.last_speech_at = h.clock.t                 # ... and a voice starts just before the ten minutes are up
+        asyncio.get_running_loop().call_later(0.05, lambda: setattr(h.clock, "t", h.clock.t + 10))
+
+    chat.during = tv_talks
+    h.tick()
+    assert chat.stops == [("patient_left", REST_LINE["zh-TW"])] and h.slot.heard_at is None
+    assert h.slot.outcomes == {"live": "ended", "checkin": "patient_left"}
+
+
+def test_a_voice_near_a_sighting_counts_for_the_live_companions_rest_rule():
+    chat = FakeLiveChat(block=0.2)
+    h = checkin_live(chat)
+    start = h.clock.t
+
+    def talks_in_view():
+        h.clock.t += 100
+        h.see(identity_status="verified")               # the patient in view ...
+        chat.last_speech_at = h.clock.t + VOICE_SEEN_SECONDS   # ... speaks, the camera's next answers not in yet
+
+    chat.during = talks_in_view
+    h.tick()
+    assert h.slot.heard_at == start + 100 + VOICE_SEEN_SECONDS and chat.stops == []
 
 
 def test_a_due_medicine_ends_the_live_chat_with_reachys_line():
@@ -290,7 +328,7 @@ def test_a_due_medicine_ends_the_live_chat_with_reachys_line():
     h = checkin_live(chat)
     chat.during = h.slot.medicine_due                   # a heartbeat's task_due while the chat runs
     h.tick()
-    assert chat.stops == [("medicine", MEDICINE_LINE["zh-TW"])]
+    assert chat.stops == [("medicine", MEDICINE_LINE["zh-TW"])] and chat.clips == ["medicine"]
     assert h.slot.outcomes == {"live": "ended", "checkin": "medicine"} and h.slot.state == "WIND_DOWN"
     h.run_until(lambda: h.slot.done)
     assert h.slot.result == "completed" and "wind_down" not in h.clips.played
@@ -302,10 +340,10 @@ def test_a_hand_to_mouth_moment_during_reachys_closing_line_is_no_news_for_famil
     stop = chat.stop
     sip = {"event_id": "e1", "decision": "uncertain", "confidence": 0.3, "frame_seq": 7}
 
-    def closing_line(reason, say=None):
+    def closing_line(reason, say=None, clip=None):
         h.stream.frame_seq = 8
         h.see(identity_status="verified", extra_events=[sip])   # a sip while Reachy says its line
-        asyncio.get_running_loop().call_later(0.05, stop, reason, say)   # the line takes a moment
+        asyncio.get_running_loop().call_later(0.05, stop, reason, say, clip)   # the line takes a moment
 
     chat.stop = closing_line
     chat.during = h.slot.medicine_due
@@ -351,6 +389,36 @@ def test_a_live_companion_chat_without_a_camera_goes_on_as_todays_chat(caplog):
     # Today's chat in a new conversation, as after a fallback the robot decides itself.
     assert ("conversation_start", "task-1", "zh-TW") in h.app.calls and h.slot.chat_id == "c1"
     assert h.slot.outcomes == {"live": "camera_failed"} and h.slot.state == "CHECKIN"
+
+
+def test_todays_chat_after_the_camera_failed_still_hears_the_patient():
+    """0.18.4 review: the fallback opens today's chat with the camera dead for CAMERA_LOST_SECONDS, so no sighting is
+    near. Who speaks is unknown, never "nobody": the listener's gate keeps the patient's words (they reach the server
+    and its risk screen) and their voice keeps the companion awake, as before 0.18.4 (it opened deaf, and rested ten
+    minutes after the last sighting)."""
+    chat = FakeLiveChat(block=True)
+    h = checkin_live(chat)
+
+    def camera_dies():
+        h.stream.camera.state = "unavailable"
+        asyncio.get_running_loop().call_later(0.05, setattr, h.clock, "t", h.clock.t + CAMERA_LOST_SECONDS)
+
+    chat.during = camera_dies
+    h.tick()
+    assert h.slot.outcomes == {"live": "camera_failed"} and h.slot.state == "CHECKIN"
+    now = h.clock.t
+    assert h.stream.camera.state == "unavailable" and h.slot.seen_at < now - VOICE_SEEN_SECONDS
+    for mode in ("chat", "meal", "done"):
+        assert h.slot._accept_segment(now - 2, now, mode) is True
+    h.voice.speak("我不想活了")
+    h.tick(1)
+    assert h.app.named("conversation_turn")[-1][1:3] == ("c1", "我不想活了")
+    h.tick(REST_AFTER_SECONDS - 60)
+    h.voice.speaking = True                               # the patient talks on, ten minutes after the last sighting
+    h.tick(1)
+    h.voice.speaking = False
+    h.tick(30)
+    assert h.slot.state == "CHECKIN" and ("conversation_end", "c1", "patient_left") not in h.app.calls
 
 
 def test_a_companion_ending_never_cuts_the_servers_help_line():
@@ -529,3 +597,273 @@ def test_without_the_live_module_the_robot_app_says_so(monkeypatch, caplog, tmp_
     with caplog.at_level(logging.WARNING, logger="medcare_reachy.bridge.session"):
         assert open_live_chat(LIVE_APP, LiveAudioRobot(), FakeSpeaker(), tmp_path) is None
     assert "live voice is off in this robot app" in caplog.text
+
+
+# ── Reachy's lines from their kept copies in the live voice (bridge/lines.py) ───
+def test_the_greeting_comes_from_the_kept_copy_when_the_task_says_live(tmp_path):
+    chat = FakeLiveChat()
+    h = Harness(live_task(reason="checkin"), voice=True, speaker=True, live_chat=chat.factory)
+    kept_wav(tmp_path / "checkin_greeting.wav", 0.5)
+    h.lines.files["checkin_greeting"] = (tmp_path / "checkin_greeting.wav", "k1")
+    h.find_patient()
+    assert h.lines.refreshed == [list(LINE_IDS)]                            # at the lease, in the background
+    assert h.robot.calls.index("wake") < h.robot.calls.index("play_clip:checkin_greeting")
+    assert h.robot.calls.count("play_clip:checkin_greeting") == 1 and h.speaker.said == []
+    assert h.robot.clips_played == [tmp_path / "checkin_greeting.wav"]
+    assert h.voice.spoken == [CHECKIN_GREETING["zh-TW"]]                      # the listener is told the words ...
+    assert h.voice.holds == 0 and h.voice.max_holds == 1                     # ... and was held while they played
+    h.tick()
+    assert chat.lines is h.lines                                             # the chat plays the kept lines too
+    assert h.slot.outcomes == {"live": "ended", "checkin": "goodbye"}
+
+
+def test_a_check_in_without_live_greets_from_the_kept_copy_too(tmp_path):
+    """The contract of 19 Oct 2026: every line in the GPT voice, not only around a live chat (0.16.0's v1 rule)."""
+    h = Harness(live_task(reason="checkin", live=False), voice=True, speaker=True)
+    kept_wav(tmp_path / "checkin_greeting.wav", 0.5)
+    h.lines.files["checkin_greeting"] = (tmp_path / "checkin_greeting.wav", "k1")
+    h.find_patient()
+    assert h.speaker.said == [] and h.robot.calls.count("play_clip:checkin_greeting") == 1
+    assert h.lines.refreshed == [list(LINE_IDS)]                            # a 404 drops old copies
+
+
+@pytest.mark.parametrize("error", [ValueError("only 16-bit PCM clips are supported"), FileNotFoundError("gone")])
+def test_a_kept_greeting_that_cannot_be_played_is_said_by_matcha_and_logged_once(tmp_path, caplog, error, monkeypatch):
+    chat = FakeLiveChat()
+    h = Harness(live_task(reason="checkin"), voice=True, speaker=True, live_chat=chat.factory)
+    kept_wav(tmp_path / "checkin_greeting.wav", 0.5)
+    h.lines.files["checkin_greeting"] = (tmp_path / "checkin_greeting.wav", "k1")
+    play = h.robot.play_clip
+
+    def play_copy(path, *args):
+        if path.name == "checkin_greeting.wav":
+            raise error                                  # only the saved copy is bad; newly synthesised WAV works
+        return play(path, *args)
+
+    monkeypatch.setattr(h.robot, "play_clip", play_copy)
+    with caplog.at_level(logging.WARNING, logger="medcare_reachy.bridge.session"):
+        h.find_patient()
+    assert h.speaker.synthesised == [CHECKIN_GREETING["zh-TW"]] and h.slot.state == "CHECKIN" and not h.slot.done
+    assert h.voice.holds == 0
+    assert [r.levelname for r in caplog.records if "could not be played" in r.getMessage()] == ["WARNING"]
+    assert not [r for r in caplog.records if r.levelname == "ERROR"]         # never tick()'s bridge_error
+
+
+def test_a_line_cache_that_fails_never_ends_the_task_and_each_line_is_said_as_before(caplog):
+    """A failure in the line cache itself is never the slot's end (tick()'s catch-all, bridge_error): Matcha greets,
+    and after a live risk ending the manifest's wind-down plays."""
+    h = Harness(live_task(reason="checkin"), voice=True, speaker=True, lines=BrokenLines(),
+                live_chat=FakeLiveChat(LiveOutcome("ended", "risk", "c9", risk=True)).factory)
+    with caplog.at_level(logging.WARNING, logger="medcare_reachy.bridge.session"):
+        h.find_patient()
+        assert h.speaker.synthesised == [CHECKIN_GREETING["zh-TW"]] and h.slot.state == "CHECKIN" and not h.slot.done
+        h.tick()
+        h.run_until(lambda: h.slot.done)
+    assert h.slot.result == "completed" and "wind_down" in h.clips.played
+    assert all(path.stem.startswith("medcare-search-") for path in h.robot.clips_played) and h.voice.holds == 0
+    assert [r.levelname for r in caplog.records if "could not be played" in r.getMessage()] == ["WARNING"] * 2
+    assert not [r for r in caplog.records if r.levelno >= logging.ERROR]
+
+
+def test_a_lines_folder_the_robot_cannot_look_into_never_ends_a_live_check_in(tmp_path, monkeypatch, caplog):
+    """Spec goal 4: a bad copy never ends a task or a chat. The robot cannot look into its lines folder (EACCES, which
+    pathlib's is_file passes on): Matcha says the greeting and the server's help line, whole, and the task goes on to
+    its wind-down."""
+    class Lines(LineCache):
+        def refresh(self, ids):   # the background fetch is test_lines' business
+            return None
+
+    lines = Lines(tmp_path / "lines", None, "zh-TW", run_blocking=inline)
+    lines.dir.mkdir(parents=True)
+    for line_id in ("checkin_greeting", "helpline"):
+        kept_wav(lines.path(line_id), 0.5)
+        lines.path(line_id).with_suffix(".json").write_text('{"key": "k1"}', encoding="utf-8")
+    refuse_stat(monkeypatch, lines.dir)
+    socket, made = FakeSocket(), []
+
+    async def connect(url, headers):
+        return socket
+
+    def real_chat(app, robot, speaker, models_dir):
+        made.append(LiveChat(LIVE_APP, robot, speaker, connect=connect, clock=h.clock.monotonic, sleep=no_wait,
+                             run_blocking=inline, speech_start=object()))
+        return made[-1]
+
+    h = Harness(live_task(reason="checkin"), voice=True, speaker=True, live_chat=real_chat, lines=lines)
+    with caplog.at_level(logging.WARNING):
+        h.find_patient()
+        assert h.speaker.synthesised == [CHECKIN_GREETING["zh-TW"]] and h.slot.state == "CHECKIN"
+
+        async def scenario():
+            tick = asyncio.ensure_future(h.slot.tick())
+            await until(lambda: made and socket.json_sent())   # the chat said start
+            socket.serve({"type": "ready", "conversation_id": "c9"})
+            socket.serve({"type": "say", "speech_text": HELP, "reason": "risk",
+                          "clip": {"id": "helpline", "key": "k1"}})
+            socket.serve({"type": "end", "reason": "risk", "risk": True})
+            await tick
+
+        asyncio.run(scenario())
+    assert made[0].lines is lines
+    heard = h.robot.heard()
+    assert list(heard[heard != 0]) == [8192] * said(HELP)                    # Matcha's help line, whole
+    assert h.slot.outcomes == {"live": "ended", "checkin": "risk"} and h.slot.state == "WIND_DOWN"
+    assert not h.app.named("conversation_start")                             # no text chat opened instead
+    assert all(path.stem.startswith("medcare-search-") for path in h.robot.clips_played)
+    assert not [r for r in caplog.records if r.levelno >= logging.ERROR]
+
+
+def test_without_a_line_cache_the_session_speaks_as_before():
+    h = Harness(live_task(reason="checkin"), voice=True, speaker=True, live_chat=FakeLiveChat().factory)
+    h.slot.lines = None
+    h.find_patient()
+    assert h.speaker.synthesised == [CHECKIN_GREETING["zh-TW"]]
+    assert all(path.stem.startswith("medcare-search-") for path in h.robot.clips_played)
+
+
+def test_no_wind_down_after_a_live_chat_that_ended_with_the_patients_goodbye(tmp_path):
+    h = checkin_live(FakeLiveChat())                                         # ends "goodbye"
+    h.lines.files["wind_down"] = (tmp_path / "wind_down.wav", "k1")
+    h.tick()
+    assert h.slot.state == "WIND_DOWN"
+    h.run_until(lambda: h.slot.done)
+    assert "wind_down" not in h.clips.played and "play_clip:wind_down" not in h.robot.calls
+    assert h.slot.result == "completed" and h.robot.calls[-1] == "sleep"
+
+
+def test_the_wind_down_after_a_live_risk_ending_comes_from_the_kept_copy_else_the_manifest(tmp_path):
+    h = checkin_live(FakeLiveChat(LiveOutcome("ended", "risk", "c9", risk=True)))
+    h.lines.files["wind_down"] = (tmp_path / "wind_down.wav", "k1")
+    h.tick()
+    h.run_until(lambda: h.slot.done)
+    assert "play_clip:wind_down" in h.robot.calls and "wind_down" not in h.clips.played
+    assert h.voice.holds == 0
+
+    h = checkin_live(FakeLiveChat(LiveOutcome("ended", "risk", "c9", risk=True)))   # no copy kept
+    h.tick()
+    h.run_until(lambda: h.slot.done)
+    assert "wind_down" in h.clips.played and "play_clip:wind_down" not in h.robot.calls
+
+    h = checkin_live(FakeLiveChat(LiveOutcome("ended", "risk", "c9", risk=True)))   # a copy that cannot play
+    h.lines.files["wind_down"] = (tmp_path / "wind_down.wav", "k1")
+    h.robot.play_clip_error = ValueError("only 16-bit PCM clips are supported")
+    h.tick()
+    h.run_until(lambda: h.slot.done)
+    assert "wind_down" in h.clips.played and h.slot.result == "completed"
+
+
+def test_a_text_chat_goodbye_after_a_live_fallback_still_winds_down_from_the_kept_copy(tmp_path):
+    h = checkin_live(FakeLiveChat(LiveOutcome("fallback", "live_ended", "c7")))
+    h.lines.files["wind_down"] = (tmp_path / "wind_down.wav", "k1")
+    h.app.turn_ids = 4
+    h.tick()
+    h.app.replies = [{"reply": "再見", "speech_text": "再见", "end": True}]
+    h.voice.speak("好，拜拜")
+    h.tick(1)
+    assert h.slot.outcomes == {"live": "live_ended", "checkin": "goodbye"}   # not a live goodbye: GPT-Live said no bye
+    h.run_until(lambda: h.slot.done)
+    assert "play_clip:wind_down" in h.robot.calls and "wind_down" not in h.clips.played
+
+
+def test_a_dose_tasks_live_goodbye_skips_the_wind_down(tmp_path):
+    h = Harness(live_task([dose(1)]), voice=True, speaker=True, live_chat=FakeLiveChat().factory)
+    h.lines.files["wind_down"] = (tmp_path / "wind_down.wav", "k1")
+    h.find_patient()
+    h.verify_and_prompt()
+    h.see(identity_status="verified", recorded=RECORDED)
+    h.tick()
+    h.tick()                                             # the live chat runs and ends with the goodbye
+    assert h.slot.state == "WIND_DOWN" and h.slot.outcomes["checkin"] == "goodbye"
+    h.run_until(lambda: h.slot.done)
+    assert "wind_down" not in h.clips.played and "play_clip:wind_down" not in h.robot.calls
+    assert h.slot.result == "completed"
+
+
+def test_a_dose_only_task_winds_down_from_the_kept_copy_too(tmp_path):
+    h = Harness(make_task([dose(1)]))
+    h.lines.files["wind_down"] = (tmp_path / "wind_down.wav", "k1")
+    h.find_patient()
+    h.verify_and_prompt()
+    h.see(identity_status="verified", recorded=RECORDED)
+    h.tick()
+    assert h.slot.state == "WIND_DOWN" and "live" not in h.slot.outcomes
+    h.run_until(lambda: h.slot.done)
+    assert "play_clip:wind_down" in h.robot.calls and "wind_down" not in h.clips.played
+
+
+# ── the speaker lead (0.18.8, the settings page's speaker_lead_seconds) ──
+@pytest.mark.parametrize("lead", [0.25, 0.0])
+def test_every_live_chat_gets_the_settings_pages_speaker_lead(lead):
+    """The session hands the live chat its speaker lead as it hands the kept lines: the settings page's value from the
+    runner (0 is the just-in-time speaker of 0.18.7, for an A/B by ear)."""
+    chat = FakeLiveChat()
+    h = Harness(live_task(reason="checkin"), voice=True, speaker=True, live_chat=chat.factory, speaker_lead=lead)
+    h.find_patient()
+    h.tick()
+    assert chat.runs and chat.speaker_lead == lead
+
+
+def test_the_runner_hands_the_speaker_lead_to_every_slot(monkeypatch):
+    from medcare_reachy.bridge import runner as runner_module
+
+    made = []
+
+    class Spy:
+        def __init__(self, task, **kwargs):
+            made.append(kwargs)
+            self.done, self.result = True, "completed"
+
+    monkeypatch.setattr(runner_module, "SlotSession", Spy)
+    for lead in (0.3, 0.0):
+        runner = runner_module.Runner(app=None, robot=None, clips=None, stream=None, speaker_lead=lead)
+        asyncio.run(runner.run_slot(make_task([dose(1)])))
+    assert [kwargs["speaker_lead"] for kwargs in made] == [0.3, 0.0]
+    assert runner_module.Runner(app=None, robot=None, clips=None, stream=None).speaker_lead == 0.0
+
+
+@pytest.mark.parametrize("peer_close_seconds", [0.0, 2.0])
+def test_goodbye_reaches_wind_down_without_waiting_two_seconds_for_close(monkeypatch, peer_close_seconds):
+    from websockets.asyncio import client
+
+    socket, options, close_times = FakeSocket(), {}, []
+
+    class Connection:
+        send = socket.send
+        recv = socket.receive
+
+        async def close(self, code):
+            # Model websockets' closing handshake: the peer takes 2 s, but its configured deadline aborts it.
+            began = h.clock.t
+            h.clock.t += min(peer_close_seconds, options["close_timeout"])
+            await socket.close(code)
+            close_times.append((began, h.clock.t))
+
+    async def connect(url, **kwargs):
+        options.update(kwargs)
+        return Connection()
+
+    monkeypatch.setattr(client, "connect", connect)
+
+    def real_chat(app, robot, speaker, models_dir):
+        return LiveChat(LIVE_APP, robot, speaker, connect=live_module.connect_websocket,
+                        clock=h.clock.monotonic, sleep=no_wait, run_blocking=inline, speech_start=object())
+
+    h = Harness(live_task(reason="checkin"), voice=True, speaker=True, live_chat=real_chat)
+    h.find_patient()
+    assert h.slot.state == "CHECKIN"
+
+    async def scenario():
+        tick = asyncio.create_task(h.slot.tick())
+        await until(lambda: socket.json_sent())
+        socket.serve({"type": "ready", "conversation_id": "c9"})
+        socket.serve({"type": "end", "reason": "goodbye"})
+        await tick
+
+    asyncio.run(scenario())
+    assert h.slot.state == "WIND_DOWN" and h.slot.outcomes["checkin"] == "goodbye"
+    assert socket.closed and socket.closed_with == 1000
+    assert options["open_timeout"] == live_module.CONNECT_TIMEOUT == 5.0
+    assert options["close_timeout"] == live_module.CLOSE_TIMEOUT == 0.3
+    [(began, ended)] = close_times
+    assert h.clock.t - began == pytest.approx(min(peer_close_seconds, 0.3))
+    assert ended == h.clock.t

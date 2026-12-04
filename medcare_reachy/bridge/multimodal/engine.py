@@ -11,7 +11,11 @@ fused probabilities when at least two modalities are present, otherwise the face
 dose watched in silence is reported exactly as before and the server's reliability thresholds still apply.
 
 Between `begin` and `end` every fused score is kept as a sample for `summary()`, which the slot session files
-with the dose's confirmation evidence.
+with the dose's confirmation evidence. From robot app 0.18.4 the voice's and the words' own probabilities of every
+segment heard meanwhile are kept too (at most MAX_HEARD_SAMPLES each), and summary() reports their means as `voice`
+and `words`, in the server's label names, for the server to fuse with its own reading of the face: voice and words
+only ever reached the summary fused into a face score within VOICE_TTL, and no robot summary filed had one. Never
+the words themselves.
 """
 
 from __future__ import annotations
@@ -34,6 +38,7 @@ log = logging.getLogger(__name__)
 VOICE_TTL = 10.0            # a voice/text score stays current this long after the sentence ended
 MAX_BRANCH_FAILURES = 3     # a branch that raises this often in a row is switched off (logged once)
 MAX_SAMPLES = 1000
+MAX_HEARD_SAMPLES = 100     # the voice's and the words' probabilities kept per dose (one per segment heard)
 # The Space's defaults (config.json "fusion"): face 0.5 / voice 0.3 / text 0.9, face temperature fitted on CREMA-D.
 DEFAULT_WEIGHTS = {"speech": 0.3, "face": 0.5, "text": 0.9}
 DEFAULT_TEMPERATURES = {"speech": 1.0, "face": 6.461479787306789, "text": 1.0}
@@ -61,6 +66,7 @@ class MultimodalEmotion:
         self._text = BranchResult(status="no_transcript")
         self._voice_at = float("-inf")
         self._samples: list = []            # (fused probs, used) while a dose is watched
+        self._heard: dict = {"speech": [], "text": []}   # each segment's voice / words probs while a dose is watched
         self._counts = {"face": 0, "speech": 0, "text": 0}
         self._failures = {"speech": 0, "text": 0}
         self._off: set = set()
@@ -77,6 +83,7 @@ class MultimodalEmotion:
         with self.lock:
             self.active, self.intk_id = True, intk_id
             self._samples = []
+            self._heard = {"speech": [], "text": []}
             self._counts = {"face": 0, "speech": 0, "text": 0}
 
     def end(self) -> None:
@@ -84,9 +91,13 @@ class MultimodalEmotion:
             self.active = False
 
     def summary(self) -> dict:
-        """What was heard and seen while the dose was watched: the average fused emotion and the sample counts."""
+        """What was heard and seen while the dose was watched: the average fused emotion and the sample counts (top,
+        confidence and probabilities from the face-scored samples, as before 0.18.4), and from 0.18.4 `voice` and
+        `words` when segments were heard: each {n, top, confidence, probabilities}, the mean of the segments' own
+        probabilities in the server's label names (to_server). Never the words themselves."""
         with self.lock:
             samples, counts, intk_id = list(self._samples), dict(self._counts), self.intk_id
+            heard = {branch: list(probs) for branch, probs in self._heard.items()}
         out = {"intk_id": intk_id, "samples": len(samples), "modalities": counts, "branches": self.branches}
         if samples:
             mean = np.mean([probs for probs, _ in samples], axis=0)
@@ -94,6 +105,12 @@ class MultimodalEmotion:
             out["confidence"] = round(float(mean.max()), 3)
             out["probabilities"] = {name: round(float(p), 3) for name, p in zip(EMOTIONS, mean)}
             out["fused_samples"] = sum(1 for _, used in samples if len(used) > 1)
+        for key, branch in (("voice", "speech"), ("words", "text")):
+            if heard[branch]:
+                mean = np.mean(heard[branch], axis=0)
+                out[key] = {"n": len(heard[branch]), "top": EMOTIONS[int(mean.argmax())],
+                            "confidence": round(float(mean.max()), 3),
+                            "probabilities": {name: round(p, 3) for name, p in to_server(mean).items()}}
         return out
 
     # ── the microphone (DoneListener thread) ──
@@ -106,6 +123,11 @@ class MultimodalEmotion:
             lang = "zh" if self.language in CHINESE else self.language
             words = self._run("text", lambda: self.text.classify(text, lang)[0])
         with self.lock:
+            for branch, result in (("speech", speech), ("text", words)):
+                if result is not None and result.present and self.active:   # end() may have come meanwhile
+                    kept = self._heard[branch]
+                    kept.append(np.asarray(result.probs, dtype=np.float64))
+                    del kept[:-MAX_HEARD_SAMPLES]
             if speech is not None:
                 self._speech = speech
                 self._counts["speech"] += speech.present

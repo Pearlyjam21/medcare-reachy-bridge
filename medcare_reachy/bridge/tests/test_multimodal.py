@@ -1,12 +1,14 @@
 """Multimodal emotion: label maps and fusion (as the Space tests them), the governor's fallback rule, and the engine
 that fuses the face with what the microphone thread heard."""
 
+import json
+
 import numpy as np
 import pytest
 
 from medcare_reachy.bridge.emotion import LABELS as SERVER_LABELS
 from medcare_reachy.bridge.multimodal import ComputeGovernor, MultimodalEmotion
-from medcare_reachy.bridge.multimodal.engine import to_server
+from medcare_reachy.bridge.multimodal.engine import MAX_HEARD_SAMPLES, to_server
 from medcare_reachy.bridge.multimodal.face import FaceBranch
 from medcare_reachy.bridge.multimodal.fusion import OK, BranchResult, fuse
 from medcare_reachy.bridge.multimodal.governor import LAPTOP, ROBOT
@@ -235,6 +237,59 @@ def test_summary_without_samples_still_says_what_was_available():
     mood.begin(3)
     assert mood.summary() == {"intk_id": 3, "samples": 0, "modalities": {"face": 0, "speech": 0, "text": 0},
                               "branches": {"face": True, "speech": False, "text": False}}
+
+
+def test_summary_reports_the_voice_and_the_words_heard_without_any_face():
+    """0.18.4: what the done listener heard reaches the dose's summary on its own, each branch's mean in the server's
+    label names; the face-scored keys stay as they were (none here: no frame was scored); never the words."""
+    mood, _ = make_engine(FakeSpeech("sad"), FakeText("happy"))
+    mood.begin(5)
+    mood.hear(np.zeros(16000, np.float32), 1.0, 2.0, "我吃完了")
+    mood.hear(np.zeros(16000, np.float32), 3.0, 4.0, "我吃完了")
+    summary = mood.summary()
+    assert summary["samples"] == 0 and "top" not in summary and "probabilities" not in summary
+    assert summary["modalities"] == {"face": 0, "speech": 2, "text": 2}
+    voice, words = summary["voice"], summary["words"]
+    assert (voice["n"], voice["top"], voice["confidence"]) == (2, "sad", 0.8)
+    assert (words["n"], words["top"], words["confidence"]) == (2, "happy", 0.9)
+    assert list(voice["probabilities"]) == list(SERVER_LABELS) == list(words["probabilities"])
+    assert voice["probabilities"]["sad"] == 0.8 and voice["probabilities"]["neutral"] == 0.033
+    assert sum(words["probabilities"].values()) == pytest.approx(1.0, abs=0.005)
+    assert "吃完" not in json.dumps(summary, ensure_ascii=False)
+
+
+def test_a_face_scored_summary_keeps_its_keys_and_gains_the_voice():
+    mood, _ = make_engine(FakeSpeech("sad"))
+    mood.begin(5)
+    mood.score(FRAME, PACKET, BOX)
+    mood.hear(np.zeros(16000, np.float32), 1.0, 2.0, None)
+    summary = mood.summary()
+    assert summary["top"] == "happy" and summary["samples"] == 1 and set(summary["probabilities"]) == set(EMOTIONS)
+    assert summary["voice"]["n"] == 1 and summary["voice"]["top"] == "sad" and "words" not in summary
+
+
+def test_the_voice_and_the_words_start_afresh_with_each_dose_and_are_capped():
+    speech = FakeSpeech()
+    mood, _ = make_engine(speech, FakeText("sad"))
+    mood.begin(1)
+    for emotion in ("sad", "sad", "neutral"):
+        speech.emotion = emotion
+        mood.hear(np.zeros(16000, np.float32), 1.0, 2.0, "嗯")
+    voice = mood.summary()["voice"]
+    assert voice["n"] == 3 and voice["top"] == "sad" and voice["confidence"] == pytest.approx((0.8 * 2 + 0.2 / 6) / 3,
+                                                                                             abs=0.001)
+    mood.begin(2)                                                # the next dose
+    assert "voice" not in mood.summary() and "words" not in mood.summary()
+    for _ in range(MAX_HEARD_SAMPLES + 5):
+        mood.hear(np.zeros(16000, np.float32), 1.0, 2.0, "嗯")
+    assert mood.summary()["voice"]["n"] == mood.summary()["words"]["n"] == MAX_HEARD_SAMPLES
+    mood.end()
+    mood.hear(np.zeros(16000, np.float32), 3.0, 4.0, "嗯")       # after the watch: nothing more is kept
+    assert mood.summary()["voice"]["n"] == MAX_HEARD_SAMPLES
+    english, _ = make_engine(FakeSpeech(), FakeText(), language="en")
+    english.begin(3)
+    english.hear(np.zeros(16000, np.float32), 1.0, 2.0, "I feel sad")
+    assert "voice" in english.summary() and "words" not in english.summary()   # words unsupported: no branch
 
 
 def test_streamed_frames_are_scored_without_landmarks():

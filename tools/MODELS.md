@@ -46,3 +46,17 @@ writes `reference.json`. `tests/test_vision_accuracy.py` compares this app's pip
 
 On a 90-frame moving clip (VIDEO mode on both sides) the mouth and fingertip points differ by 0.6–0.8 px on average,
 with jitter equal to MediaPipe's.
+
+## The wake call's name spotter (robot app 0.18.6)
+
+Not in the package: `tools/deploy_to_robot.py` installs it in `~/.medcare_reachy/models/stt/kws` (next to the
+listener's `silero_vad.onnx`), from the k2-fsa/sherpa-onnx release `kws-models`,
+`sherpa-onnx-kws-zipformer-zh-en-3M-2025-12-20.tar.bz2`, its files renamed as the MedAiCarePlus server's
+`models/attention/SOURCE.md` says (`encoder-epoch-13-avg-2-chunk-16-left-64.int8.onnx` as `encoder.int8.onnx`,
+`decoder-epoch-13-avg-2-chunk-16-left-64.onnx` as `decoder.onnx`, `joiner-epoch-13-avg-2-chunk-16-left-64.int8.onnx`
+as `joiner.int8.onnx`, `tokens.txt`), and pinned by the server's SHA-256 (`bridge/wake.py` `MODEL_SHA256`, the
+deploy's `KWS_SHA256`). The same model and keywords as the server's attention gate: a 3M-parameter streaming zipformer
+transducer for open-vocabulary keyword spotting (pinyin and ARPAbet tokens). Licence: the sherpa-onnx project is
+Apache-2.0; the release states no separate model licence (open, as on the server). Developed in China (the k2-fsa /
+Next-gen Kaldi team): the user approved it for name spotting on 15 Nov 2026 and for spotting on the robot on 16 Nov
+2026 (the wake call).

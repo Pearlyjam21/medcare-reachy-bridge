@@ -54,9 +54,25 @@
           </span>
         </label>
         <label class="check">
+          <input name="speech_wobble" type="checkbox" checked>
+          <span>Head moves with Reachy's voice in a chat</span>
+        </label>
+        <label class="check">
+          <input name="idle_moves" type="checkbox" checked>
+          <span>Small idle movements when nobody is talking
+            <small>While Reachy is awake in a chat, or waits for family's answer, and nobody talks, it makes a small, slow movement now and then (an antenna twitch, a slight head tilt, a breath, a glance) so it does not look frozen. Never while it is asleep, looks for the patient, watches a dose or speaks, and never with the movement switch above off. After a motor error it stops them until it wakes again.</small>
+          </span>
+        </label>
+        <label class="check">
           <input name="follow_face" type="checkbox" checked>
           <span>Follow the patient's face while a medicine is taken
             <small>From the prompt until the dose is resolved, Reachy turns its head to keep the patient's face in the middle of its camera. It holds still while a hand-to-mouth movement is being checked.</small>
+          </span>
+        </label>
+        <label class="check">
+          <input name="follow_face_chat" type="checkbox" checked>
+          <span>Follow the patient's face in a chat
+            <small>While Reachy chats with the patient, it slowly turns its head toward them and keeps looking at them, also while it speaks (at most 25° to either side, 10° up or 12° down, never faster than 15° a second, without turning its body). Only the patient the camera recognises; it holds still while it turns toward people talking to each other (not when the patient only looks away), while it dances or plays an emotion, and during a closing or help line, and turns back to the front after 5 seconds without them. After a motor error it stops until it wakes again. Never with the movement switch above off.</small>
           </span>
         </label>
         <label class="check">
@@ -72,6 +88,10 @@
             <option value="laptop">Always on the laptop (server)</option>
           </select>
           <small>With the fallback, the robot hands over when it scores fewer than half the frames due, takes over half a second per score three times in a row, or fails three times; it tries again after a minute. On the laptop the robot only streams its camera.</small>
+        </label>
+        <label>Speaker lead in a live chat (seconds)
+          <input name="speaker_lead_seconds" type="number" min="0" max="0.5" step="0.05" value="0.3">
+          <small>Keep 0.3. Reachy's voice goes to its speaker this far ahead of the moment it is heard, so a busy moment on the robot no longer cuts it. 0 feeds the speaker just in time, as before version 0.18.8, to compare by ear; at most 0.5.</small>
         </label>
         <button type="submit">Save and connect</button>
         <p id="form-error" class="error" role="alert"></p>

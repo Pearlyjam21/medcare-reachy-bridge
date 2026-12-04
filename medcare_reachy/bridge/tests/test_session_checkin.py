@@ -8,13 +8,265 @@ import pytest
 from medcare_reachy.bridge.app_client import (
     AppClient, AppUnreachable, NotAuthorised, RequestRejected, SessionLost)
 from medcare_reachy.bridge import session as session_module
+from medcare_reachy.bridge.lines import LINE_IDS
 from medcare_reachy.bridge.session import (
     CHECKIN_GREETING, COMPANION_CAPTURE_FPS, MEDICINE_LINE, REST_AFTER_SECONDS, REST_LINE, UNREACHABLE_LIMIT,
-    SlotSession)
+    VOICE_SEEN_SECONDS, SlotSession)
 from medcare_reachy.bridge.tests.fakes import (
     FakeClips, FakeClock, FakeRobot, FakeSpeaker, FakeStream, FakeVoice, Harness, dose, make_task)
 
 RECORDED = {"event_id": "ev1", "status": "taken"}
+
+
+async def checkin_tick(h, advance=0.0):
+    """Keep background work on one loop, as the runner does, while the existing fake clock controls time."""
+    h.clock.t += advance
+    await h.slot.tick()
+    for _ in range(12):
+        await asyncio.sleep(0)
+
+
+@pytest.mark.parametrize("live", [False, True])
+def test_checkin_verified_during_wake_skips_greeting_and_opens_without_waiting_for_centring(live, caplog, monkeypatch):
+    from medcare_reachy.bridge.tests.test_session_live import FakeLiveChat
+    monkeypatch.setattr(session_module, "speech_models_dir", lambda voice: "fake-models")
+
+    async def scenario():
+        h = Harness(make_task([], reason="checkin", checkin=True), voice=True, speaker=True)
+        h.slot.task["live"] = live
+        chat = FakeLiveChat()
+        h.slot.live_chat = chat.factory
+        finish_hold = asyncio.Event()
+        opened = []
+        chat.during = lambda: opened.append(h.clock.t)
+
+        async def hardware(fn, *args):
+            if fn.__name__ == "wake":
+                assert h.stream.attached and h.robot.calls[-1] == "restore_media"
+                assert h.statuses() == []                 # camera attachment never advances the lease
+                h.clock.t += 0.7
+                h.see(identity_status="verified")
+                h.clock.t += 1.9                          # the original wake still takes 2.6 seconds
+            if fn.__name__ == "hold_head":
+                await finish_hold.wait()
+            return fn(*args)
+
+        h.slot.run_blocking = hardware
+        with caplog.at_level("INFO", logger="medcare_reachy.bridge.session"):
+            await checkin_tick(h)
+            assert h.slot.state == "CHECKIN" and h.clock.t == pytest.approx(1002.6)
+            assert h.statuses() == ["searching", "in_progress"]
+            await checkin_tick(h)
+        assert not h.slot.checkin_center.done()
+        assert CHECKIN_GREETING["zh-TW"] not in h.voice.spoken
+        assert not h.robot.clips_played and not h.speaker.synthesised
+        assert not any(call.startswith("look_around") for call in h.robot.calls)
+        assert (opened == [pytest.approx(1002.6)] if live else h.app.named("conversation_start"))
+        if not live:
+            assert h.speaker.said == ["今天感觉怎么样？"]
+        logs = [r.getMessage() for r in caplog.records if "check-in found the patient" in r.getMessage()]
+        assert len(logs) == 1 and "camera started 0.0 s, verified 0.7 s, greeting skipped" in logs[0]
+        finish_hold.set()
+        await h.slot.checkin_center
+
+    asyncio.run(scenario())
+
+
+def test_checkin_grace_expires_then_greeting_and_scan_overlap_and_opening_waits_for_the_whole_line(tmp_path):
+    from medcare_reachy.bridge.tests.test_live import kept_wav
+
+    async def scenario():
+        h = Harness(make_task([], reason="checkin", checkin=True), voice=True, speaker=True)
+        path = tmp_path / "checkin_greeting.wav"
+        kept_wav(path, 3.3)
+        h.lines.files["checkin_greeting"] = (path, "k1")
+        finish_line, finish_scan = asyncio.Event(), asyncio.Event()
+        playing, scanning = [], []
+
+        async def hardware(fn, *args):
+            if fn.__name__ == "play_clip":
+                assert h.slot.state == "SEARCHING" and h.voice.holds == 1
+                playing.append(h.clock.t)
+                await finish_line.wait()
+                assert not args[2]()                      # verification never cancels this line
+            if fn.__name__ == "look_around":
+                scanning.append(h.clock.t)
+                await finish_scan.wait()
+            return fn(*args)
+
+        h.slot.run_blocking = hardware
+        await checkin_tick(h)
+        await checkin_tick(h, 0.8)
+        assert not playing and not scanning
+        await checkin_tick(h, 0.2)
+        assert playing == scanning == [pytest.approx(1001.0)]
+        h.see(identity_status="verified")
+        await checkin_tick(h, 0.2)
+        assert h.statuses() == ["searching", "in_progress"] and h.slot.state == "SEARCHING"
+        assert h.voice.holds == 1 and not h.app.named("conversation_start")
+        assert not h.slot.checkin_move.done() and "stop_clip" not in h.robot.calls
+        await checkin_tick(h, 3.1)
+        finish_line.set()
+        await h.slot.search_speech
+        await checkin_tick(h)
+        assert h.slot.state == "CHECKIN" and h.voice.holds == 0
+        await checkin_tick(h)
+        assert h.speaker.said == ["今天感觉怎么样？"] and h.voice.max_holds == 1
+        assert h.robot.calls.index("play_clip:checkin_greeting") < h.robot.calls.index("say:今天感觉怎么样？")
+        assert not h.slot.checkin_move.done()              # centring waits behind it, the opening does not
+        finish_scan.set()
+        await h.slot.checkin_center
+
+    asyncio.run(scenario())
+
+
+def test_checkin_verification_during_scan_is_acted_on_within_a_quarter_second():
+    async def scenario():
+        h = Harness(make_task([], reason="checkin", checkin=True), voice=True, speaker=True)
+        finish_scan = asyncio.Event()
+
+        async def hardware(fn, *args):
+            if fn.__name__ == "look_around":
+                await finish_scan.wait()                  # a 1.5-second SDK move is still in flight
+            return fn(*args)
+
+        h.slot.run_blocking = hardware
+        await checkin_tick(h)
+        await checkin_tick(h, session_module.CHECKIN_SEEN_GRACE_SECONDS)
+        assert h.slot.search_speech.done() and not h.slot.checkin_move.done()
+        h.clock.t += 0.01
+        h.see(identity_status="verified")
+        verified = h.clock.t
+        await checkin_tick(h, 0.2)
+        assert h.slot.state == "CHECKIN" and h.statuses()[-1] == "in_progress"
+        await checkin_tick(h)
+        assert h.app.named("conversation_start") and h.clock.t - verified <= 0.25
+        assert not h.slot.checkin_move.done()
+        h.slot.stop("stop_all")
+        stopping = asyncio.create_task(h.slot.tick())
+        await asyncio.sleep(0)
+        assert "sleep" not in h.robot.calls               # no worker may issue a late move after sleep
+        finish_scan.set()
+        await stopping
+        assert h.robot.calls[-2:] == ["hold_head", "sleep"] and h.slot.done
+
+    asyncio.run(scenario())
+
+
+def test_checkin_greet_when_seen_always_finishes_the_greeting_before_chat(monkeypatch):
+    monkeypatch.setattr(session_module, "CHECKIN_GREET_WHEN_SEEN", True)
+
+    async def scenario():
+        h = Harness(make_task([], reason="checkin", checkin=True), voice=True, speaker=True)
+        finish_line = asyncio.Event()
+
+        async def hardware(fn, *args):
+            if fn.__name__ == "wake":
+                h.see(identity_status="verified")
+            if fn.__name__ == "play_clip":
+                await finish_line.wait()
+                assert not args[2]()
+            return fn(*args)
+
+        h.slot.run_blocking = hardware
+        await checkin_tick(h)
+        assert h.slot.state == "SEARCHING" and h.slot.checkin_greeted
+        assert h.voice.spoken == [CHECKIN_GREETING["zh-TW"]] and h.voice.holds == 1
+        assert not h.app.named("conversation_start")
+        finish_line.set()
+        await h.slot.search_speech
+        await checkin_tick(h)
+        await checkin_tick(h)
+        assert h.app.named("conversation_start") and h.voice.max_holds == 1
+        await h.slot.checkin_center
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("kind", ["medicine", "wake", "resumed", "medicine_wake"])
+def test_checkin_early_camera_does_not_change_other_wake_paths(kind):
+    task = make_task([dose(1)] if kind == "medicine" else [], reason="checkin" if kind != "medicine" else "upcoming",
+                     checkin=True, status="searching" if kind == "resumed" else "leased")
+    if kind in ("wake", "medicine_wake"):
+        task[kind] = True
+    h = Harness(task, voice=True, speaker=True)
+
+    def wake():
+        assert h.stream.attached is None                  # no early camera outside the fresh check-in
+        h.robot.calls.append("wake")
+
+    h.robot.wake = wake
+    h.tick()
+    assert not h.slot.fast_checkin and h.slot.checkin_camera is None
+    assert h.slot.state == {"medicine": "ANNOUNCE", "wake": "CHECKIN", "resumed": "SEARCHING",
+                            "medicine_wake": "ANNOUNCE"}[kind]
+    if kind == "wake":
+        assert h.statuses() == ["searching", "in_progress"] and not h.speaker.said
+    if kind == "medicine":
+        assert h.statuses() == []                         # medicine arms its deadline after camera setup
+
+
+def test_checkin_early_camera_failure_is_retried_in_searching():
+    h = Harness(make_task([], reason="checkin", checkin=True), voice=True, speaker=True)
+    h.app.fail["monitor_start"] = [AppUnreachable("offline")]
+    h.tick()
+    h.tick(session_module.CHECKIN_SEEN_GRACE_SECONDS)
+    assert h.slot.state == "SEARCHING" and h.statuses() == [] and h.slot.monitor is None
+    h.tick()
+    assert h.slot.monitor is not None and h.statuses() == ["searching"] and not h.slot.done
+
+
+def test_checkin_stop_cancels_a_pending_early_camera_request():
+    async def scenario():
+        h = Harness(make_task([], reason="checkin", checkin=True), voice=True, speaker=True)
+        pending = asyncio.Event()
+
+        async def monitor(*args, **kwargs):
+            await pending.wait()
+            raise AssertionError("a stopped check-in must not attach a late camera")
+
+        h.app.monitor_start = monitor
+        await checkin_tick(h)
+        camera = h.slot.checkin_camera
+        assert not camera.done()
+        h.slot.stop("stop_all")
+        await checkin_tick(h)
+        assert camera.cancelled() and h.slot.done and h.stream.attached is None
+        assert h.robot.calls[-1] == "sleep" and not h.app.named("conversation_start")
+
+    asyncio.run(scenario())
+
+
+def test_checkin_greeting_timeout_uses_the_wav_length_and_stops_before_any_opening(tmp_path, monkeypatch):
+    from medcare_reachy.bridge.tests.test_live import kept_wav
+
+    async def scenario():
+        h = Harness(make_task([], reason="checkin", checkin=True), voice=True, speaker=True)
+        path = tmp_path / "checkin_greeting.wav"
+        kept_wav(path, 3.3)
+        h.lines.files["checkin_greeting"] = (path, "k1")
+        wait_for = asyncio.wait_for
+        limits = []
+
+        async def timed_player(awaitable, timeout):
+            if getattr(awaitable, "cr_code", None) is h.slot._speak.__func__.__code__:
+                limits.append(timeout)
+                awaitable.close()
+                h.clock.t += timeout                     # a player stuck past the WAV's length and drain margin
+                h.see(identity_status="verified")
+                raise asyncio.TimeoutError
+            return await wait_for(awaitable, timeout)
+
+        monkeypatch.setattr(asyncio, "wait_for", timed_player)
+        await checkin_tick(h)
+        await checkin_tick(h, session_module.CHECKIN_SEEN_GRACE_SECONDS)
+        await checkin_tick(h)
+        assert limits == [pytest.approx(4.3)]
+        assert h.slot.done and h.slot.result == "checkin_greeting_timeout"
+        assert "stop_clip" in h.robot.calls and h.voice.holds == 0
+        assert not h.app.named("conversation_start") and not h.speaker.said
+
+    asyncio.run(scenario())
 
 
 def after_one_dose(checkin=True, **session):
@@ -26,7 +278,7 @@ def after_one_dose(checkin=True, **session):
     return h
 
 
-def test_after_the_last_dose_reachy_chats_then_observes():
+def test_after_the_last_dose_reachy_chats_then_rests():
     h = after_one_dose()
     assert h.slot.state == "CHECKIN"
     h.tick()   # opens the conversation and speaks the opening line
@@ -45,10 +297,11 @@ def test_after_the_last_dose_reachy_chats_then_observes():
     h.voice.speak("好，拜拜")
     h.tick(1)
     assert ("conversation_end", "c1", "goodbye") in h.app.calls
-    assert h.slot.state == "POST_SLOT_OBSERVE" and h.slot.outcomes["checkin"] == "goodbye"
-    assert h.voice.active is False
-    h.tick()   # POST_SLOT_OBSERVE opens its own camera session (the companion's was flagged)
-    assert h.stream.attached["session_id"] == "s4" and h.stream.max_fps is None   # observing on, at the full rate
+    assert h.slot.state == "WIND_DOWN" and h.slot.outcomes["checkin"] == "goodbye"
+    assert h.voice.active is False and h.stream.max_fps is None   # the camera's own rate again
+    h.tick()   # no watch after the slot (POST_SLOT_OBSERVE is gone): the companion's camera session ends
+    assert h.slot.done and h.stream.attached is None and len(h.app.named("monitor_start")) == 3
+    assert h.clips.played[-1] == "wind_down"
 
 
 def test_the_observe_session_of_a_companion_session_says_companion_and_one_outside_it_does_not():
@@ -63,15 +316,12 @@ def test_the_observe_session_of_a_companion_session_says_companion_and_one_outsi
     h.app.replies = [{"reply": "再見", "speech_text": "再见", "end": True}]
     h.voice.speak("好，拜拜")
     h.tick(1)
-    assert h.slot.state == "POST_SLOT_OBSERVE" and h.slot.companion_since is None
-    h.tick()
-    assert h.app.monitor_companion[-1] is False   # the watch after the dose runs on a new session, without the flag
-    assert h.stream.attached["session_id"] == "s4"
+    assert h.slot.state == "WIND_DOWN" and h.slot.companion_since is None
 
 
 def test_without_checkin_consent_there_is_no_conversation():
     h = after_one_dose(checkin=False)
-    assert h.slot.state == "POST_SLOT_OBSERVE"
+    assert h.slot.state == "WIND_DOWN"
     assert not h.app.named("conversation_start")
 
 
@@ -101,7 +351,7 @@ def test_reachy_rests_after_ten_minutes_with_no_voice_and_nobody_seen():
     h.tick(2)
     assert h.speaker.said[-1] == REST_LINE["zh-TW"] and h.voice.spoken[-1] == REST_LINE["zh-TW"]
     assert ("conversation_end", "c1", "patient_left") in h.app.calls
-    assert h.slot.state == "WIND_DOWN"                    # Reachy sleeps now: no two minutes of POST_SLOT_OBSERVE
+    assert h.slot.state == "WIND_DOWN"                    # Reachy sleeps now
     h.run_until(lambda: h.slot.done)
     assert "wind_down" not in h.clips.played             # it has just said why it rests
     assert h.app.named("task_status")[-1][1:] == (
@@ -135,22 +385,95 @@ def test_a_stale_sighting_never_keeps_reachy_awake():
     assert h.speaker.said[-1] == REST_LINE["zh-TW"] and ("conversation_end", "c1", "patient_left") in h.app.calls
 
 
-def test_the_patients_voice_keeps_reachy_awake():
+def test_the_patients_voice_keeps_reachy_awake_when_heard_near_a_sighting():
+    """0.18.4: a voice counts for the rest rule only within VOICE_SEEN_SECONDS of a verified sighting."""
+    h = after_one_dose()
+    h.tick()
+    start = h.clock.t
+    h.see(identity_status="verified")                     # the patient in view ...
+    h.tick(1)
+    h.see(identity_status="searching")                    # ... then just out of it
+    h.tick(VOICE_SEEN_SECONDS - 2)
+    h.voice.speaking = True                               # heard VOICE_SEEN_SECONDS after the sighting (no turn yet)
+    h.tick(1)
+    h.voice.speaking = False
+    assert h.slot.heard_at == start + VOICE_SEEN_SECONDS
+    h.tick(REST_AFTER_SECONDS - 2)                        # past the sighting's ten minutes, not the voice's
+    assert h.slot.state == "CHECKIN" and not h.app.named("conversation_end")
+    h.tick(3)
+    assert ("conversation_end", "c1", "patient_left") in h.app.calls
+
+
+def test_a_voice_with_nobody_in_view_never_keeps_reachy_awake():
+    """A TV or people talking nearby, the patient not seen for ten minutes: Reachy rests while the voice goes on."""
     h = after_one_dose()
     h.tick()
     h.see(identity_status="searching")
-    h.tick(REST_AFTER_SECONDS - 10)
-    h.voice.speaking = True                               # the listener hears the patient (no turn yet)
-    h.tick(1)
-    h.voice.speaking = False
-    h.tick(REST_AFTER_SECONDS - 1)
-    assert h.slot.state == "CHECKIN" and not h.app.named("conversation_end")
-    h.voice.speak("我還在這裡")                             # a turn counts too
-    h.tick(1)
-    h.tick(REST_AFTER_SECONDS - 1)
-    assert h.slot.state == "CHECKIN" and not h.app.named("conversation_end")
-    h.tick(2)
-    assert ("conversation_end", "c1", "patient_left") in h.app.calls
+    h.tick(REST_AFTER_SECONDS - 30)
+    h.voice.speaking = True                               # the listener hears speech from then on
+    for _ in range(10):
+        h.tick(5)
+    assert ("conversation_end", "c1", "patient_left") in h.app.calls and h.speaker.said[-1] == REST_LINE["zh-TW"]
+    assert h.slot.heard_at is None and h.slot.voice_at is not None   # the idle movements still wait after it
+
+
+def test_the_listener_takes_a_segment_for_the_patients_only_near_a_sighting():
+    h = after_one_dose()
+    assert h.voice.accept_segment == h.slot._accept_segment   # the slot gives the bridge's one listener its gate
+    seen = h.slot.seen_at
+    assert seen is not None
+    for mode in ("chat", "meal", "done"):
+        assert h.slot._accept_segment(seen + 10, seen + VOICE_SEEN_SECONDS, mode) is True
+        assert h.slot._accept_segment(seen + 10, seen + VOICE_SEEN_SECONDS + 0.1, mode) is False
+        # words that waited behind a slow decode: the patient was seen after they ended, still in view
+        assert h.slot._accept_segment(seen - 40, seen - 30, mode) is True
+    nobody = Harness(make_task([dose(1)], microphone=True, checkin=True), voice=True, speaker=True)
+    nobody.to_state("SEARCHING")
+    nobody.tick()                                         # a working camera that has not seen the patient yet
+    assert nobody.slot.monitor is not None and nobody.stream.camera.state == "ok"
+    assert nobody.slot.seen_at is None and nobody.slot._accept_segment(1.0, 2.0, "done") is False
+
+
+@pytest.mark.parametrize("camera", ["no session", "unavailable", "idle"])
+def test_without_a_working_camera_every_voice_is_the_patients_as_before_0_18_4(camera):
+    """0.18.4 review: only a working camera can tell that nobody is in view. Without one (no camera session, or a
+    stream camera that is not "ok") who spoke is unknown, never "nobody": the listener keeps every segment and a voice
+    keeps the companion awake, as before 0.18.4."""
+    h = after_one_dose()
+    h.tick()                                              # today's chat is open
+    h.see(identity_status="searching")
+    h.tick(REST_AFTER_SECONDS / 2)                        # the last sighting is long past
+    now = h.clock.t
+    assert h.slot._accept_segment(now - 2, now, "chat") is False   # the camera works and sees nobody
+    if camera == "no session":
+        h.slot.monitor = None
+    else:
+        h.stream.camera.state = camera
+    for mode in ("chat", "meal", "done"):
+        assert h.slot._accept_segment(now - 2, now, mode) is True
+    h.voice.speaking = True
+    h.slot._note_heard()
+    assert h.slot.heard_at == now                         # the rest rule counts the voice
+
+
+def test_a_sighting_the_stream_got_during_a_slow_turn_counts_before_the_next_tick():
+    """0.18.4 review: today's chat refreshes seen_at only between ticks, and a tick waits for a slow turn, Reachy's
+    reply and its playback report. The stream's newer verified answer for the attached session counts meanwhile,
+    read only (the listener's thread), so the patient's quick answer is not dropped as nobody in view."""
+    h = after_one_dose()
+    h.tick()                                              # today's chat is open
+    h.see(identity_status="verified")
+    h.tick()
+    seen = h.slot.seen_at
+    h.clock.t += 20                                       # no tick for 20 s ...
+    h.see(identity_status="verified")                     # ... while the camera's answers keep coming
+    now = h.clock.t
+    assert h.slot._accept_segment(now - 1, now, "chat") is True
+    assert h.slot.seen_at == seen                         # read only: the next tick refreshes it
+    h.see(identity_status="searching")                    # the newest answer verifies nobody: seen_at decides
+    assert h.slot._accept_segment(now - 1, now, "chat") is False
+    h.stream.latest = {"session_id": "another", "identity_status": "verified"}   # not the attached session's
+    assert h.slot._accept_segment(now - 1, now, "chat") is False
 
 
 def test_a_due_medicine_ends_the_chat_with_reachys_line():
@@ -220,9 +543,9 @@ def test_hand_to_mouth_moments_while_chatting_are_no_news_for_family():
     h.app.replies = [{"reply": "再見", "speech_text": "再见", "end": True}]
     h.voice.speak("好，拜拜")
     h.tick(1)
-    assert h.slot.state == "POST_SLOT_OBSERVE"
+    assert h.slot.state == "WIND_DOWN"
     later = {"event_id": "e2", "decision": "uncertain", "confidence": 0.4}
-    h.see(identity_status="verified", extra_events=[sip, later])   # after the chat, at the full rate: as before
+    h.see(identity_status="verified", extra_events=[sip, later])   # after the chat: as before
     h.tick(1)
     assert h.app.named("extra_event") == [("extra_event", "e2", "uncertain", 0.4)]
 
@@ -242,7 +565,7 @@ def test_a_hand_to_mouth_moment_during_reachys_last_line_is_no_news_either():
     h.app.replies = [{"reply": "再見", "speech_text": "再见", "end": True}]
     h.voice.speak("好，拜拜")
     h.tick(1)
-    assert h.slot.state == "POST_SLOT_OBSERVE" and not h.app.named("extra_event")
+    assert h.slot.state == "WIND_DOWN" and not h.app.named("extra_event")
     h.speaker.say = say
     in_flight = {"event_id": "e2", "decision": "uncertain", "confidence": 0.3, "frame_seq": 41}   # answered late
     later = {"event_id": "e3", "decision": "uncertain", "confidence": 0.4, "frame_seq": 42}
@@ -258,7 +581,7 @@ def test_a_silence_limit_can_still_be_set(monkeypatch):
     h.tick(24)
     assert h.slot.state == "CHECKIN"
     h.tick(2)
-    assert ("conversation_end", "c1", "silence") in h.app.calls and h.slot.state == "POST_SLOT_OBSERVE"
+    assert ("conversation_end", "c1", "silence") in h.app.calls and h.slot.state == "WIND_DOWN"
 
 
 def test_a_risk_answer_ends_with_the_risk_reason():
@@ -274,14 +597,14 @@ def test_consent_refused_by_the_server_skips_the_conversation():
     h = after_one_dose()
     h.app.fail["conversation_start"] = [NotAuthorised(status=403, detail="checkin_consent_required")]
     h.tick()
-    assert h.slot.state == "POST_SLOT_OBSERVE" and h.slot.outcomes["checkin"] == "unavailable"
+    assert h.slot.state == "WIND_DOWN" and h.slot.outcomes["checkin"] == "unavailable"
     assert h.slot.done is False
 
 
 def test_conversation_only_task_greets_finds_the_patient_and_chats():
     h = Harness(make_task([], reason="checkin", checkin=True), voice=True, speaker=True)
     h.find_patient()
-    assert h.speaker.said[0] == CHECKIN_GREETING["zh-TW"]
+    assert h.speaker.synthesised == [CHECKIN_GREETING["zh-TW"]]
     assert "wake_greeting" not in h.clips.played
     assert h.slot.state == "CHECKIN" and "in_progress" in h.statuses()
     h.tick()
@@ -401,7 +724,7 @@ def test_words_the_server_refuses_still_end_the_check_in():
 
 
 def test_a_timed_out_timings_post_is_not_an_outage():
-    """With the real AppClient: a slow metrics endpoint must not make the slot fail closed 10 s later."""
+    """With the real AppClient: a slow metrics endpoint must not make the slot fail closed UNREACHABLE_LIMIT later."""
     clock = FakeClock()
 
     def handler(request):
@@ -532,10 +855,10 @@ def test_no_mm_or_gestures_once_the_conversation_is_over():
     h.app.replies = [{"reply": "再見", "speech_text": "再见", "end": True}]
     h.voice.speak("好，拜拜")
     h.tick(1)
-    assert h.slot.state == "POST_SLOT_OBSERVE" and h.clips.played.count("ack") == 1
+    assert h.slot.state == "WIND_DOWN" and h.clips.played.count("ack") == 1
     h.tick(1)
     calls = h.robot.calls
-    assert gestures(h)[-1] == "gesture:None" and calls.index("hold_head", calls.index("say:再见")) > 0
+    assert gestures(h)[-1] == "gesture:None" and calls[-1] == "sleep"
     assert not any(call.startswith("gesture:") for call in calls[calls.index("say:再见") + 2:])
 
 
@@ -598,3 +921,40 @@ def test_a_failing_reply_leaves_reachy_still():
     h.tick(1)
     calls = h.robot.calls
     assert calls[calls.index("gesture:think"):] == ["gesture:think", "gesture:speak", "gesture:None", "sleep"]
+
+
+def test_todays_chat_says_its_own_lines_from_the_kept_copies_in_the_live_voice(tmp_path):
+    """The contract of 19 Oct 2026: every line in the GPT voice, a text-chat check-in's too (0.16.0 kept them Matcha
+    outside a live chat). The greeting and the rest line are the kept copies, told to the listener."""
+    h = Harness(make_task([], reason="checkin", checkin=True), voice=True, speaker=True)
+    from medcare_reachy.bridge.tests.test_live import kept_wav
+    kept_wav(tmp_path / "checkin_greeting.wav", 0.5)
+    for line_id in ("checkin_greeting", "rest", "medicine", "wind_down"):
+        h.lines.files[line_id] = (tmp_path / f"{line_id}.wav", "k1")
+    h.find_patient()
+    h.tick()                                             # opens today's chat and says its opening
+    h.see(identity_status="searching")
+    h.tick(REST_AFTER_SECONDS + 1)                       # nobody heard or seen: the rest line
+    h.run_until(lambda: h.slot.done)
+    assert h.speaker.said == ["今天感觉怎么样？"]   # the server's opening (no clip came with it)
+    assert [call for call in h.robot.calls if call.startswith("play_clip:")] == ["play_clip:checkin_greeting",
+                                                                                 "play_clip:rest"]
+    assert REST_LINE["zh-TW"] in h.voice.spoken and h.voice.holds == 0
+    assert ("conversation_end", "c1", "patient_left") in h.app.calls
+    assert h.lines.refreshed == [list(LINE_IDS)]
+
+
+def test_todays_chat_medicine_ending_plays_the_kept_copy_else_matcha(tmp_path):
+    h = after_one_dose()
+    h.lines.files["medicine"] = (tmp_path / "medicine.wav", "k1")
+    h.tick()
+    h.slot.medicine_due()
+    h.tick(0.2)
+    assert "play_clip:medicine" in h.robot.calls and MEDICINE_LINE["zh-TW"] not in h.speaker.said
+    assert ("conversation_end", "c1", "medicine") in h.app.calls and h.slot.state == "WIND_DOWN"
+
+    h = after_one_dose()                                  # no copy kept: Matcha, as before
+    h.tick()
+    h.slot.medicine_due()
+    h.tick(0.2)
+    assert h.speaker.said[-1] == MEDICINE_LINE["zh-TW"] and "play_clip:medicine" not in h.robot.calls

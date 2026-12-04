@@ -21,15 +21,26 @@ def load_manifest(path: Path = MANIFEST) -> dict:
 class ClipPlayer:
     """Plays `<clips_dir>/<language>/<clip_id>.wav`; a missing file is logged once and counted, never fatal.
 
+    `lines` (bridge/lines.py LineCache, or None): the kept copy of a clip's id in the server's live voice plays before
+    the manifest's Matcha WAV, so every line is in one voice; English, which has no manifest WAVs, gets one too. A
+    cache that fails is logged once per clip and the WAV plays.
+
     A group of variants in the manifest (`"variants": {"thinking": [...]}`: the check-in's thinking phrases) plays
     one of its clips each time, so Reachy doesn't sound canned: every variant once in a shuffled order, then again,
     never the same one twice in a row. Variants without a WAV are skipped; with none, nothing plays. `played` names
     the clips played.
+
+    `wavs` False (the app since 0.18.0: no Matcha anywhere, the user's request of 15 Nov 2026): the manifest's WAVs,
+    rendered with Matcha by the deploy, never play; a clip plays only from its kept copy in the live voice, and a
+    medicine's clip (med_*, rendered by the server in the live voice) from its file. A clip without either is missing.
     """
 
     def __init__(self, robot, clips_dir: Path, language: str, manifest: dict | None = None,
-                 rng: random.Random | None = None):
+                 rng: random.Random | None = None, lines=None, wavs: bool = True):
         self.robot = robot
+        self.wavs = wavs
+        self.lines = lines   # set after the start too (service.default_bridge: the cache needs the server client)
+        self._unkept: set[str] = set()   # clips whose kept copy could not be looked up, and was logged
         self.dir = Path(clips_dir) / language
         self.manifest = manifest if manifest is not None else load_manifest()
         self.missing: set[str] = set()
@@ -44,13 +55,36 @@ class ClipPlayer:
     def _file(self, clip_id: str) -> Path | None:
         if clip_id not in self.manifest["clips"] and not clip_id.startswith("med_"):
             raise KeyError(f"unknown clip {clip_id}")
+        kept = self._kept(clip_id)
+        if kept is not None:
+            if not self.wavs:
+                self.missing.discard(clip_id)   # its copy came since
+            return kept
         path = self.path(clip_id)
+        if not self.wavs and not clip_id.startswith("med_"):
+            if clip_id not in self.missing:
+                log.warning("clip %s has no copy in the live voice yet, so it is not said (no Matcha WAVs)", clip_id)
+            self.missing.add(clip_id)
+            return None
         if not path.is_file():
             if clip_id not in self.missing:
                 log.warning("clip %s missing at %s", clip_id, path)
             self.missing.add(clip_id)
             return None
         return path
+
+    def _kept(self, clip_id: str) -> Path | None:
+        """The kept copy of this clip in the live voice, or None (no cache, no copy, or a failed lookup: logged)."""
+        if self.lines is None:
+            return None
+        try:
+            return self.lines.kept(clip_id)
+        except Exception as error:
+            if clip_id not in self._unkept:
+                self._unkept.add(clip_id)
+                log.warning("clip %s: its kept copy in the live voice could not be looked up (%s); the WAV plays",
+                            clip_id, type(error).__name__)
+            return None
 
     def variant(self, clip_id: str) -> str | None:
         """The clip to play for `clip_id`: a group's next variant with a WAV (None when none has one), or the clip."""
@@ -120,7 +154,10 @@ class ClipPlayer:
         self.missing.discard(path.stem)
 
     def audit(self) -> set[str]:
-        """Record every manifest clip without a WAV, so the first heartbeat already reports them."""
+        """Record every manifest clip without a WAV, so the first heartbeat already reports them. Without `wavs` the
+        WAVs don't count: a clip is missing only once it had no kept copy when it was to play."""
+        if not self.wavs:
+            return set(self.missing)
         for clip_id in self.manifest["clips"]:
             if not self.path(clip_id).is_file():
                 self.missing.add(clip_id)

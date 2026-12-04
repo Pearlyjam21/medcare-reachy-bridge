@@ -1,8 +1,10 @@
 """Async client for the app's private device API (/api/device/*, port 8001)."""
 
+import asyncio
 import json
 import logging
 import time
+from urllib.parse import quote
 
 import httpx
 
@@ -10,7 +12,14 @@ log = logging.getLogger(__name__)
 
 DEFAULT_TIMEOUT = 10.0
 METRICS_TIMEOUT = 3.0   # timings only: never keep a conversation waiting on them
+FAMILY_ANSWER_TIMEOUT = 5.0   # one poll for family's answer: the robot asks again 3 s later
+SPEECH_CLIP_TIMEOUT = 5.0     # a sentence in the live voice: Matcha says it after this long (the server waits 8 s)
+STT_TIMEOUT = 8.0             # the 「我吃完了」 listener's segment as text from the server: local Whisper after this long
+STT_BACKOFF_SECONDS = 60.0    # ... and after a timeout or no connection, the local Whisper at once for this long
+WAKE_CONNECT_TIMEOUT = 5.0    # the wake call's utterance (bridge/wake.py): connecting to the server at most this long,
+WAKE_READ_TIMEOUT = 10.0      # ... and its answer (SenseVoice on the server: ~0.3 s) at most this long, then a retry
 LIVE_PATH = "/api/device/conversations/live"   # the live chat's WebSocket (bridge/live.py)
+CALL_PATH = "/api/device/call"                 # a family call's WebSocket (bridge/call.py)
 
 
 class BridgeError(Exception):
@@ -57,6 +66,12 @@ class DoseRefused(SessionLost):
     def speech_text(self) -> str | None:
         text = (self.body or {}).get("speech_text")
         return text.strip() if isinstance(text, str) and text.strip() else None
+
+    @property
+    def clip(self) -> dict | None:
+        """The sentence in the live voice ({"id": "speech", "key"}: AppClient.speech_clip), when the server sent one."""
+        clip = (self.body or {}).get("clip")
+        return clip if isinstance(clip, dict) else None
 
 
 class ServiceUnavailable(BridgeError):
@@ -105,6 +120,7 @@ class AppClient:
         self._clock = clock
         # First failure time of the current outage; the slot session fails closed on it.
         self.unreachable_since: float | None = None
+        self._stt_skip_until = float("-inf")   # stt(): no request before then (STT_BACKOFF_SECONDS)
 
     async def __aenter__(self):
         return self
@@ -177,6 +193,24 @@ class AppClient:
         return await self._request("POST", f"/api/device/tasks/{task_id}/event", track_outage=False,
                                    json={"intk_id": intk_id, "outcome": outcome, "evidence": evidence})
 
+    async def family_answer(self, task_id: str, confirmation_id: str | None = None) -> dict | None:
+        """What family answered on LINE to the task's confirmation request (the quick fixes of 19 Oct 2026): the
+        request `confirmation_id` names (the id its POST answered), else the task's newest. The server's answer
+        ({"confirmation_id", "status": open|confirmed|denied|expired, "intk_ids", ...}, or {"status": "none"}), or
+        None on any failure: the robot polls it while it waits (session.AWAIT_FAMILY), and a failed poll is only a
+        poll without an answer. Never raises (tick() reads a 404 as the task gone) and never starts an outage, save
+        NotAuthorised (401/403: the device revoked or its consent withdrawn), on which the robot fails closed."""
+        params = {"id": confirmation_id} if confirmation_id else {}
+        try:
+            found = await self._request("GET", f"/api/device/tasks/{task_id}/confirmation", track_outage=False,
+                                        params=params, timeout=FAMILY_ANSWER_TIMEOUT)
+        except NotAuthorised:
+            raise
+        except Exception as exc:   # BridgeError, a body that is no JSON
+            log.debug("family answer for task %s not read: %r", task_id, exc)
+            return None
+        return found if isinstance(found, dict) else None
+
     async def med_clip(self, med_id: int, position: int, language: str, etag: str | None = None):
         """The server's spoken prompt for a medicine (services/med_clips.py): (WAV bytes, key), "unchanged" when
         `etag` still names the server's clip, or None when the server has none or cannot be reached (the robot then
@@ -192,6 +226,95 @@ class AppClient:
         if response.status_code != 200 or not response.content:
             return None
         return response.content, response.headers.get("ETag", "").strip('"')
+
+    async def line_clip(self, line_id: str, language: str, etag: str | None = None):
+        """One of Reachy's own lines in the server's live voice (services/voice_lines.py, bridge/lines.py): (WAV
+        bytes, key), "unchanged" when `etag` still names the server's copy, "missing" when the server has none to
+        serve now (404: no live voice, an unknown id, or a per-patient line without check-in consent; the robot drops
+        its copy), or None when the server cannot be reached or fails (the robot keeps what it has). Never raises and
+        never starts an outage."""
+        headers = {"If-None-Match": f'"{etag}"'} if etag else {}
+        try:
+            response = await self._http.get(f"/api/device/clips/line/{line_id}", headers=headers,
+                                            params={"language": language}, timeout=40.0)
+        except httpx.HTTPError:
+            return None
+        if response.status_code == 304:
+            return "unchanged"
+        if response.status_code == 404:
+            return "missing"
+        if response.status_code != 200 or not response.content:
+            return None
+        return response.content, response.headers.get("ETag", "").strip('"')
+
+    async def speech_clip(self, key: str, language: str) -> bytes | None:
+        """A sentence the server sent as text (the text chat's opening or reply, a refusal's sentence) in its live
+        voice (services/speech_clips.py): the WAV of the key the answer's `clip` named, or None when the server has
+        none (404: never issued, expired, failed or not ready in time), fails or cannot be reached; Reachy then says
+        the words with Matcha. Never raises and never starts an outage."""
+        try:
+            response = await self._http.get(f"/api/device/clips/speech/{quote(str(key), safe='')}",
+                                            params={"language": language}, timeout=SPEECH_CLIP_TIMEOUT)
+        except httpx.HTTPError:
+            return None
+        if response.status_code != 200 or not response.content:
+            return None
+        return response.content
+
+    async def stt(self, pcm16: bytes, language: str) -> str | None:
+        """One speech segment of the 「我吃完了」 listener (raw PCM16 mono 16 kHz) as text, from the server's cloud
+        speech-to-text (POST /api/device/stt, CONTRACT2 of 19 Oct 2026): the transcript ("" when nothing was said), or
+        None on any failure (404 no_cloud_stt: no live voice target or no current microphone consent; 413 or 422: too
+        long or too short; 502 stt_failed; no answer within STT_TIMEOUT in all; no network): the listener then decodes
+        it with its local Whisper (voice.DoneListener). After a timeout or no connection it answers None at once for
+        STT_BACKOFF_SECONDS (one WARNING), so a slow cloud does not cost each segment STT_TIMEOUT before Whisper; a
+        quick refusal (404, 502) is asked again at the next segment. Never raises and never starts an outage; the
+        audio and the words are never logged."""
+        if self._clock() < self._stt_skip_until:
+            return None
+        try:
+            response = await asyncio.wait_for(
+                self._http.post("/api/device/stt", content=bytes(pcm16), params={"language": language},
+                                headers={"Content-Type": "application/octet-stream"}, timeout=STT_TIMEOUT),
+                STT_TIMEOUT)
+            body = response.json() if response.status_code == 200 else None
+        except (httpx.TimeoutException, httpx.NetworkError, asyncio.TimeoutError) as error:
+            self._stt_skip_until = self._clock() + STT_BACKOFF_SECONDS
+            log.warning("the server's speech-to-text did not answer (%s); the local Whisper decodes for %.0f s",
+                        type(error).__name__, STT_BACKOFF_SECONDS)
+            return None
+        except (httpx.HTTPError, ValueError):
+            return None
+        text = body.get("text") if isinstance(body, dict) else None
+        return text.strip() if isinstance(text, str) else None
+
+    async def wake(self, pcm16: bytes, language: str, word: str, request_id: str):
+        """The wake call (robot app 0.18.6, bridge/wake.py): the utterance the robot's spotter heard its name in (raw
+        PCM16 mono 16 kHz) to POST /api/device/wake, with `language`, the spotter's `word` and `request_id` (the same
+        on a retry). A wake.WakeAnswer: the status, the body's detail, a 429's Retry-After (seconds) and a 200's
+        task_id; status None when no answer came within WAKE_CONNECT_TIMEOUT / WAKE_READ_TIMEOUT (detail: the
+        failure's name). Never raises, never starts an outage, and never logs the audio."""
+        from medcare_reachy.bridge.wake import WakeAnswer
+
+        try:
+            response = await asyncio.wait_for(self._http.post(
+                "/api/device/wake", content=bytes(pcm16),
+                params={"language": language, "word": word, "request_id": request_id},
+                headers={"Content-Type": "application/octet-stream"},
+                timeout=httpx.Timeout(WAKE_READ_TIMEOUT, connect=WAKE_CONNECT_TIMEOUT)),
+                WAKE_CONNECT_TIMEOUT + WAKE_READ_TIMEOUT + 1.0)
+        except (httpx.HTTPError, asyncio.TimeoutError, OSError) as error:
+            return WakeAnswer(None, type(error).__name__)
+        detail, body = _body(response)
+        task_id = body.get("task_id") if isinstance(body, dict) and response.status_code == 200 else None
+        retry_after = None
+        if response.status_code == 429:
+            try:
+                retry_after = float(response.headers.get("Retry-After", ""))
+            except ValueError:
+                retry_after = None
+        return WakeAnswer(response.status_code, detail if isinstance(detail, str) else None, retry_after,
+                          str(task_id) if task_id else None)
 
     async def heartbeat(self, payload: dict, camera: dict | None = None) -> dict:
         """`camera`: the camera watchdog's snapshot (state, fps, since, media), sent as "camera" when given. Servers
@@ -265,8 +388,15 @@ class AppClient:
     def live_url(self) -> str:
         """The live chat's WebSocket address on this client's server (the settings page takes only http:// and https://
         addresses): ws:// for http://, wss:// for https://."""
+        return self._ws_url(LIVE_PATH)
+
+    def call_url(self) -> str:
+        """A family call's WebSocket address on this client's server (bridge/call.py)."""
+        return self._ws_url(CALL_PATH)
+
+    def _ws_url(self, path: str) -> str:
         scheme, _, rest = self._base_url.partition("://")
-        return f"{'wss' if scheme.lower() == 'https' else 'ws'}://{rest}{LIVE_PATH}"
+        return f"{'wss' if scheme.lower() == 'https' else 'ws'}://{rest}{path}"
 
     def auth_header(self) -> dict:
         """The robot key, as the live chat's WebSocket sends it (the HTTP calls carry it already)."""

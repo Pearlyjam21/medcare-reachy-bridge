@@ -183,6 +183,38 @@ def test_a_companion_session_slows_the_stream_and_gives_the_rate_back(caplog):
     assert stream.interval == 1 / 15
 
 
+def test_a_dose_intake_takes_every_frame_of_a_30_fps_camera_and_gives_the_rate_back(caplog):
+    """focus("intake") (robot app 0.18.3): the camera's own rate, 30 fps on daemon 1.8.3, not capture_fps."""
+    stream, app, camera, clock = make_server_stream()
+    stream.focus("intake")
+    with caplog.at_level("WARNING", logger="medcare_reachy.bridge.runner"):
+        stream_camera(stream, clock, [50 + i / 30 for i in range(90)])    # 3 s of a 30 fps camera
+    assert len(app.frames) == 90 and camera.grabs == 90 and not stall_lines(caplog)
+    assert stream.interval == 1 / runner_module.INTAKE_FPS == 1 / 30
+    stream.focus("search")                                            # finding the patient: the stream's own rate
+    assert stream.interval == 1 / 15
+    stream.focus(None)
+    app.frames.clear()
+    stream_camera(stream, clock, [53.5 + i / 30 for i in range(90)])
+    assert len(app.frames) == 45
+
+
+def test_a_cap_still_holds_under_the_intake_focus_and_a_wrong_focus_is_refused():
+    stream, app, camera, clock = make_server_stream()
+    stream.focus("intake")
+    stream.set_max_fps(10.0)
+    assert stream.interval == 1 / 10
+    stream.set_max_fps(None)
+    assert stream.interval == 1 / 30
+    try:
+        stream.focus("watching")
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("an unknown focus was taken")
+    assert stream.interval == 1 / 30
+
+
 def test_after_the_camera_stalls_the_stream_does_not_burst_to_catch_up():
     stream, app, camera, clock = make_server_stream()
     times = [50 + i / 15 for i in range(15)] + [52 + i / 30 for i in range(30)]   # 1 s stall, then 30 fps
@@ -492,7 +524,7 @@ class StubSlot:
     def stop(self, reason, abort=True):
         self.stopped = (reason, abort)
 
-    def medicine_due(self):
+    def medicine_due(self, handoff=False):
         self.medicine += 1
 
 
@@ -508,9 +540,127 @@ def test_heartbeat_payload_and_stop_all():
     runner.slot = StubSlot()
     asyncio.run(runner.heartbeat_once())
     assert app.payloads == [{"robot_reachable": True, "landmark_fps": 14.8, "vision_fps": 4.9,
-                             "bridge_version": __version__, "missing_clips": 2, "companion": False}]
+                             "bridge_version": __version__, "missing_clips": 2,
+                             "features": ["react", "footing", "family_call"], "companion": False,
+                             "microphone_volume": None}]   # no microphone switch: no volume
     assert app.cameras == [StubCamera.SNAPSHOT]
     assert runner.slot.stopped == ("stop_all", True)
+
+
+class StubMicrophone:
+    """bridge/microphone.py MicrophoneSwitch as the heartbeat uses it: read() then apply(muted, volume)."""
+
+    def __init__(self, volume=80):
+        self.volume, self.calls = volume, []
+
+    async def read(self):
+        self.calls.append("read")
+        return self.volume
+
+    async def apply(self, muted, volume):
+        self.calls.append(("apply", muted, volume))
+
+
+def test_each_heartbeat_sends_the_microphone_volume_and_applies_mic_muted():
+    """Quick fix 8 (CONTRACT8.md): the Reachy card's microphone switch. The heartbeat carries the daemon's microphone
+    volume (null when it could not be read) and hands the answer's mic_muted to the switch; an older server sends none,
+    and a heartbeat without an answer changes nothing."""
+    for answer, applied in (({"stop_all": False, "mic_muted": True}, [("apply", True, 80)]),
+                            ({"stop_all": False, "mic_muted": False}, [("apply", False, 80)]),
+                            ({"stop_all": False}, []),                       # an older server
+                            ({"stop_all": False, "mic_muted": None}, []),    # not a switch value
+                            ({"stop_all": False, "mic_muted": "true"}, [])):
+        app = HeartbeatApp(answer)
+        runner = heartbeat_runner(app)
+        runner.microphone = StubMicrophone()
+        asyncio.run(runner.heartbeat_once())
+        assert app.payloads[0]["microphone_volume"] == 80
+        assert runner.microphone.calls == ["read", *applied]
+    runner = heartbeat_runner(HeartbeatApp(error=AppUnreachable("x")))
+    runner.microphone = StubMicrophone(volume=None)                          # the daemon did not answer
+    asyncio.run(runner.heartbeat_once())
+    assert runner.app.payloads[0]["microphone_volume"] is None and runner.microphone.calls == ["read"]
+    runner = heartbeat_runner(HeartbeatApp(error=NotAuthorised(status=401)))
+    runner.microphone = StubMicrophone()
+    asyncio.run(runner.heartbeat_once())
+    assert runner.microphone.calls == ["read"]                               # refused: no answer to apply
+
+
+def test_a_daemon_that_never_answers_delays_the_heartbeat_only_by_its_timeout():
+    from medcare_reachy.bridge.microphone import MicrophoneSwitch
+
+    class Silent:
+        async def volume(self):
+            await asyncio.sleep(3600)
+
+    app = HeartbeatApp({"stop_all": False})
+    runner = heartbeat_runner(app)
+    runner.microphone = MicrophoneSwitch(Silent(), timeout=0.05, run_blocking=inline)
+
+    async def scenario():
+        started = asyncio.get_running_loop().time()
+        await asyncio.wait_for(runner.heartbeat_once(), 2)
+        return asyncio.get_running_loop().time() - started
+
+    assert asyncio.run(scenario()) < 1
+    assert app.payloads[0]["microphone_volume"] is None
+
+
+CONTROL_KEY = "k" * 43   # what secrets.token_urlsafe(32) gives: 43 URL-safe characters
+
+
+def test_each_heartbeat_sends_the_control_address_and_key(monkeypatch):
+    """Quick fix 9 (CONTRACT9.md): `control` tells the server where to call POST /api/microphone and with which key;
+    left out when the address can't be found, and by a runner that has no key."""
+    asked = []
+
+    def found(server_url):
+        asked.append(server_url)
+        return "http://192.168.137.104:8042"
+
+    monkeypatch.setattr(runner_module, "control_url", found)
+    app = HeartbeatApp({"stop_all": False})
+    runner = heartbeat_runner(app)
+    assert runner.control_key is None                                         # a runner made without one
+    runner.server_url, runner.control_key = "http://192.168.137.1:8001", CONTROL_KEY
+    asyncio.run(runner.heartbeat_once())
+    assert app.payloads[0]["control"] == {"url": "http://192.168.137.104:8042", "key": CONTROL_KEY}
+    assert asked == ["http://192.168.137.1:8001"]                            # found again at every heartbeat
+    monkeypatch.setattr(runner_module, "control_url", lambda server_url: None)
+    asyncio.run(runner.heartbeat_once())
+    assert "control" not in app.payloads[1]
+    monkeypatch.setattr(runner_module, "control_url", found)
+    runner.control_key = None
+    asyncio.run(runner.heartbeat_once())
+    assert "control" not in app.payloads[2] and len(asked) == 1
+
+
+def test_a_control_address_that_takes_long_to_find_delays_the_heartbeat_only_by_its_timeout(monkeypatch):
+    """A server address with a host name needs a DNS lookup, which can hang: the heartbeat goes without `control`."""
+    import threading
+
+    release = threading.Event()
+
+    def slow(server_url):
+        release.wait(5)
+        return "http://192.168.137.104:8042"
+
+    monkeypatch.setattr(runner_module, "control_url", slow)
+    monkeypatch.setattr(runner_module, "CONTROL_URL_TIMEOUT", 0.05)
+    app = HeartbeatApp({"stop_all": False})
+    runner = heartbeat_runner(app)
+    runner.run_blocking = asyncio.to_thread
+    runner.server_url, runner.control_key = "http://laptop.local:8001", CONTROL_KEY
+
+    async def scenario():
+        started = asyncio.get_running_loop().time()
+        await asyncio.wait_for(runner.heartbeat_once(), 2)
+        elapsed = asyncio.get_running_loop().time() - started
+        release.set()
+        return elapsed
+
+    assert asyncio.run(scenario()) < 1
+    assert "control" not in app.payloads[0]
 
 
 def test_the_heartbeat_says_companion_while_the_slot_is_in_a_companion_session():
@@ -709,7 +859,7 @@ def test_a_failed_server_streak_is_logged_once_and_reported_to_the_status_page(c
     clips.missing_count = 0
     runner = Runner(app=app, robot=FakeRobot(), clips=clips, stream=StubStream(), run_blocking=inline,
                     clock=clock, server_url=SERVER)
-    assert runner.server_status() == {"url": SERVER, "reachable": False, "last_ok_seconds_ago": None,
+    assert runner.server_status() == {"url": SERVER, "state": None, "reachable": False, "last_ok_seconds_ago": None,
                                       "unreachable_for_seconds": None, "last_error": None}
     with caplog.at_level("INFO", logger="medcare_reachy.bridge.runner"):
         asyncio.run(runner.heartbeat_once())
@@ -721,10 +871,10 @@ def test_a_failed_server_streak_is_logged_once_and_reported_to_the_status_page(c
         down = runner.server_status()
         app.error = None
         asyncio.run(runner.heartbeat_once())
-    assert down == {"url": SERVER, "reachable": False, "last_ok_seconds_ago": 40.0, "unreachable_for_seconds": 30.0,
-                    "last_error": "ConnectTimeout: POST /api/device/heartbeat"}
-    assert runner.server_status() == {"url": SERVER, "reachable": True, "last_ok_seconds_ago": 0.0,
-                                      "unreachable_for_seconds": None,
+    assert down == {"url": SERVER, "state": "unreachable", "reachable": False, "last_ok_seconds_ago": 40.0,
+                    "unreachable_for_seconds": 30.0, "last_error": "ConnectTimeout: POST /api/device/heartbeat"}
+    assert runner.server_status() == {"url": SERVER, "state": "reachable", "reachable": True,
+                                      "last_ok_seconds_ago": 0.0, "unreachable_for_seconds": None,
                                       "last_error": "ConnectTimeout: POST /api/device/heartbeat"}
     assert startup_lines(caplog, "server") == [
         f"[STARTUP] server: reachable at {SERVER}",
@@ -734,7 +884,73 @@ def test_a_failed_server_streak_is_logged_once_and_reported_to_the_status_page(c
     assert startup_lines(caplog, "robot") == ["[STARTUP] robot: reachable (the SDK has its connection to the daemon)"]
 
 
-def test_a_failed_task_poll_names_its_request_and_a_rejected_key_still_counts_as_reachable(caplog):
+def test_a_rejected_key_is_not_authorised_never_reachable_and_logged_once(caplog):
+    """Issue 6 of the resilience audit (19 Oct 2026): another computer's server answered every heartbeat and task poll
+    with 401 for 24 min, and the status page said "reachable" because a 401 counted as an answer."""
+    app = HeartbeatApp({"stop_all": False})
+    clock, clips = Clock(), FakeClips()
+    clips.missing_count = 0
+    runner = Runner(app=app, robot=FakeRobot(), clips=clips, stream=StubStream(), run_blocking=inline,
+                    clock=clock, server_url=SERVER)
+    assert runner.server_status()["state"] is None
+    with caplog.at_level("INFO", logger="medcare_reachy.bridge.runner"):
+        asyncio.run(runner.heartbeat_once())
+        assert runner.server_status()["state"] == "reachable"
+        clock.t += 10
+        app.error = NotAuthorised(status=401, detail="Unauthorized")
+        for _ in range(3):
+            asyncio.run(runner.heartbeat_once())
+            clock.t += 10
+        refused = runner.server_status()
+        app.error = None
+        asyncio.run(runner.heartbeat_once())
+    assert refused == {"url": SERVER, "state": "not_authorised", "reachable": False, "last_ok_seconds_ago": 40.0,
+                       "unreachable_for_seconds": None, "last_error": "HTTP 401: POST /api/device/heartbeat"}
+    assert runner.server_status()["state"] == "reachable" and runner.server_status()["reachable"] is True
+    assert startup_lines(caplog, "server") == [
+        f"[STARTUP] server: reachable at {SERVER}",
+        f"[STARTUP] server: {SERVER} refuses this robot's key (HTTP 401: POST /api/device/heartbeat)",
+        f"[STARTUP] server: reachable at {SERVER}"]
+
+
+def test_a_heartbeat_answered_stop_all_is_not_authorised_and_keeps_the_task_polls_refusal(caplog):
+    """A revoked key or withdrawn consent: tasks/next answers 401 or 403, but the heartbeat answers 200 with stop_all
+    true. Before, each heartbeat set the state back to reachable (about 50 s of every 60) and logged the pair again."""
+    class RevokedApp(HeartbeatApp):
+        async def tasks_current(self):
+            runner.stopping.set()   # one task poll
+            raise NotAuthorised(status=401, detail="Unauthorized")
+
+    async def no_pause(seconds):
+        return None
+
+    app = RevokedApp({"stop_all": True, "microphone": False, "server_time": "t"})
+    clock, clips = Clock(), FakeClips()
+    clips.missing_count = 0
+    runner = Runner(app=app, robot=FakeRobot(), clips=clips, stream=StubStream(), run_blocking=inline,
+                    clock=clock, server_url=SERVER)
+    runner._pause = no_pause
+    with caplog.at_level("INFO", logger="medcare_reachy.bridge.runner"):
+        asyncio.run(runner.heartbeat_once())   # alone it says the key is refused, too
+        assert runner.server_status()["state"] == "not_authorised"
+        assert runner.server_status()["last_error"] == "stop_all: POST /api/device/heartbeat"
+        clock.t += 10
+        asyncio.run(runner._task_loop())       # tasks/current answers 401
+        assert runner.server_status()["last_error"] == "HTTP 401: GET /api/device/tasks/current"
+        for _ in range(5):
+            clock.t += 10
+            asyncio.run(runner.heartbeat_once())
+            assert runner.server_status()["state"] == "not_authorised"
+            assert runner.server_status()["reachable"] is False
+        app.response = {"stop_all": False, "microphone": True, "server_time": "t"}   # the key is restored
+        asyncio.run(runner.heartbeat_once())
+    assert runner.server_status()["state"] == "reachable"
+    assert startup_lines(caplog, "server") == [
+        f"[STARTUP] server: {SERVER} refuses this robot's key (stop_all: POST /api/device/heartbeat)",
+        f"[STARTUP] server: reachable at {SERVER}"]
+
+
+def test_a_failed_task_poll_names_its_request_and_a_rejected_key_is_not_authorised(caplog):
     class LoopApp:
         def __init__(self):
             self.answers = [connect_timeout("GET /api/device/tasks/current"), None,
@@ -764,11 +980,12 @@ def test_a_failed_task_poll_names_its_request_and_a_rejected_key_still_counts_as
     runner._pause = no_pause
     with caplog.at_level("INFO", logger="medcare_reachy.bridge.runner"):
         asyncio.run(runner._task_loop())
-    # tasks/current timed out, then answered; tasks/next: the key was rejected (the server answered), a 502, then
-    # an answer again.
+    # tasks/current timed out, then answered; tasks/next: the key was rejected (the server answered, but not to this
+    # robot: not_authorised, not reachable), a 502, then an answer again.
     assert startup_lines(caplog, "server") == [
         f"[STARTUP] server: cannot reach {SERVER} (ConnectTimeout: GET /api/device/tasks/current)",
         f"[STARTUP] server: reachable at {SERVER}",
+        f"[STARTUP] server: {SERVER} refuses this robot's key (HTTP 403: GET /api/device/tasks/next)",
         f"[STARTUP] server: cannot reach {SERVER} (HTTP 502: GET /api/device/tasks/next)",
         f"[STARTUP] server: reachable at {SERVER}"]
     assert runner.server_status()["reachable"] is True
@@ -996,3 +1213,159 @@ def test_a_robot_that_cannot_reopen_its_camera_only_reports_it():
 
     asyncio.run(scenario())
     assert stream.camera.state == "stalled"
+
+
+def test_the_runner_hands_the_line_cache_to_every_slot(monkeypatch):
+    made = []
+
+    class StubSession:
+        def __init__(self, task, **kwargs):
+            made.append(kwargs)
+            self.done, self.result = True, "completed"
+
+        def stop(self, reason, abort=True):
+            pass
+
+        async def tick(self):
+            pass
+
+    monkeypatch.setattr(runner_module, "SlotSession", StubSession)
+    lines = object()
+    runner = Runner(app=HeartbeatApp(), robot=FakeRobot(), clips=FakeClips(), stream=StubStream(),
+                    run_blocking=inline, lines=lines)
+    asyncio.run(runner.run_slot({"task_id": "t1", "reason": "checkin", "doses": []}))
+    assert made[0]["lines"] is lines and runner.slot is None
+    assert heartbeat_runner(HeartbeatApp()).lines is None                     # the default: Matcha and the clips only
+
+
+def health_lines(caplog):
+    return [r.getMessage() for r in caplog.records if r.getMessage().startswith("server stream health:")]
+
+
+def test_stream_health_every_30_seconds_counts_answers_round_trips_bytes_and_drops(caplog, monkeypatch):
+    monkeypatch.setattr(runner_module, "FRAME_WAIT_STEPS", 0)
+    stream, app, camera, clock = make_server_stream()
+    stream.stream_encode = lambda frame: b"j" * 3000
+
+    async def scenario():
+        app.gate = asyncio.Event()
+        stream.attach({"session_id": "s1", "generation": "g1"})
+        for at in (50.0, 51.0, 52.0):
+            clock.t = at
+            await stream.step()
+            await asyncio.sleep(0)    # start the POST at this time, then keep its answer waiting
+        clock.t = 53.0
+        await stream.step()           # all three slots are busy: one drop
+        clock.t = 55.0
+        app.gate.set()
+        await stream.drain()          # round trips 5, 4, 3 s
+        clock.t = 79.9
+        camera.frame = None
+        await stream.step()
+        assert health_lines(caplog) == []
+        clock.t = 80.0
+        await stream.step()
+        assert len(health_lines(caplog)) == 1
+        await stream.step()           # no duplicate at the same time
+        assert len(health_lines(caplog)) == 1
+        camera.frame = object()
+        app.gate = asyncio.Event()
+        await stream.step()
+        await asyncio.sleep(0)
+        clock.t = 81.0
+        app.gate.set()
+        await stream.drain()          # one 1 s round trip in the next window
+        camera.frame = None
+        clock.t = 110.0
+        await stream.step()
+        assert len(health_lines(caplog)) == 2
+        clock.t = 115.0
+        stream.detach()
+        stream.detach()               # only one final line
+
+    with caplog.at_level("INFO", logger="medcare_reachy.bridge.runner"):
+        asyncio.run(scenario())
+    assert health_lines(caplog) == [
+        "server stream health: 3 frames in 30.0 s (0.10 fps answered), round trip median 4.000 s / p90 5.000 s / "
+        "max 5.000 s, upload 0.30 kB/s, 1 dropped for want of a free request slot",
+        "server stream health: 1 frames in 30.0 s (0.03 fps answered), round trip median 1.000 s / p90 1.000 s / "
+        "max 1.000 s, upload 0.10 kB/s, 0 dropped for want of a free request slot",
+    ]
+
+
+def test_stream_health_at_session_end_ignores_old_answers_and_counts_failed_uploads(caplog):
+    stream, app, camera, clock = make_server_stream()
+    stream.stream_encode = lambda frame: b"j" * 1000
+
+    async def scenario():
+        app.gate = asyncio.Event()
+        stream.attach({"session_id": "s1", "generation": "g1"})
+        await stream.step()
+        await asyncio.sleep(0)
+        clock.t = 52.0
+        stream.attach({"session_id": "s2", "generation": "g2"})   # replacement ends the old window too
+        app.gate.set()
+        await stream.drain()
+        await stream.step()
+        await stream.drain()
+
+        async def fail(*args, **kwargs):
+            raise AppUnreachable("timeout")
+
+        app.monitor_frame = fail
+        clock.t = 53.0
+        await stream.step()
+        await stream.drain()
+        clock.t = 54.0
+        stream.detach()
+
+    with caplog.at_level("INFO", logger="medcare_reachy.bridge.runner"):
+        asyncio.run(scenario())
+    [line] = health_lines(caplog)   # the replaced session had no answers: no empty final line
+    assert "1 frames in 2.0 s" in line and "upload 1.00 kB/s" in line
+
+
+def test_on_robot_landmarks_do_not_emit_server_frame_health(caplog):
+    stream, app, camera, clock = make_stream()
+    with caplog.at_level("INFO", logger="medcare_reachy.bridge.runner"):
+        stream_camera(stream, clock, [50.0, 81.0])
+        stream.detach()
+    assert health_lines(caplog) == []
+
+
+def test_final_stream_health_skips_empty_and_sub_half_second_windows(caplog):
+    stream, app, camera, clock = make_server_stream()
+    with caplog.at_level("INFO", logger="medcare_reachy.bridge.runner"):
+        for elapsed, trips in [(0.0, []), (5.0, []), (0.0, [0.1]), (0.499, [0.1])]:
+            stream.attach({"session_id": "s1", "generation": "g1"})
+            stream._health_since = clock.t
+            stream._health_round_trips = trips.copy()
+            stream._health_bytes, stream._health_dropped = 44632, 1
+            clock.t += elapsed
+            stream.detach()
+            assert health_lines(caplog) == []
+            assert stream._health_since is None and stream._health_round_trips == []
+            assert stream._health_bytes == stream._health_dropped == 0
+        stream.attach({"session_id": "s2", "generation": "g2"})
+        stream._health_since = clock.t
+        stream._health_round_trips = [0.1]
+        clock.t += 0.5
+        stream.detach()
+        stream.detach()
+    assert len(health_lines(caplog)) == 1
+    assert "1 frames in 0.5 s" in health_lines(caplog)[0]
+
+
+def test_detach_just_after_periodic_health_does_not_log_an_empty_upload_spike(caplog):
+    stream, app, camera, clock = make_server_stream()
+    with caplog.at_level("INFO", logger="medcare_reachy.bridge.runner"):
+        stream.attach({"session_id": "s1", "generation": "g1"})
+        stream._health_since = clock.t
+        stream._health_round_trips = [0.2]
+        clock.t += 30.0
+        stream._note_stream_health()
+        stream._health_bytes = 44632   # another upload began just before detach; no answer yet
+        clock.t += 0.1
+        stream.detach()
+    assert len(health_lines(caplog)) == 1
+    assert "1 frames in 30.0 s" in health_lines(caplog)[0]

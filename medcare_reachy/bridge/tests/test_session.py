@@ -19,7 +19,7 @@ def test_a_task_asks_for_the_robots_media_back_before_it_wakes_and_greets(reason
     assert h.robot.calls[:3] == ["is_reachable", "restore_media", "wake"]
 
 
-def test_happy_path_two_doses_recorded_then_post_slot_and_wind_down():
+def test_happy_path_two_doses_recorded_then_wind_down():
     h = Harness(make_task([dose(1), dose(2)]))
     h.find_patient()
     assert h.slot.state == "MED_PROMPT"
@@ -39,15 +39,9 @@ def test_happy_path_two_doses_recorded_then_post_slot_and_wind_down():
     assert ("monitor_end", "s2") in h.app.calls          # previous dose session ended on moving on
     h.see(identity_status="verified", recorded=RECORDED)
     h.tick()
-    assert h.slot.state == "POST_SLOT_OBSERVE"
-
+    assert h.slot.state == "WIND_DOWN"   # no check-in here (no voice): Reachy rests at once, no watch after the slot
     h.tick()
-    assert h.app.named("monitor_start")[3] == ("monitor_start", "observe", None)
-    h.tick(119)
-    assert h.slot.state == "POST_SLOT_OBSERVE"
-    h.tick(1.5)
-    assert h.slot.state == "WIND_DOWN"
-    h.tick()
+    assert len(h.app.named("monitor_start")) == 3
     assert h.slot.done and h.slot.result == "completed"
     assert h.statuses() == ["searching", "in_progress", "completed"]
     assert h.app.named("task_status")[-1][2] == {"outcomes": {"1": "recorded", "2": "recorded"}}
@@ -60,6 +54,7 @@ def test_happy_path_two_doses_recorded_then_post_slot_and_wind_down():
 def test_missed_retry_announces_with_reminder_clip():
     h = Harness(make_task([dose(1)], reason="missed_retry"))
     h.to_state("SEARCHING")
+    h.tick()
     assert h.clips.played == ["reminder"]
 
 
@@ -73,7 +68,7 @@ def test_robot_unreachable_aborts_with_robot_offline():
 
 
 def test_search_scans_head_plays_searching_clip_and_times_out_as_not_found():
-    h = Harness(make_task([dose(1)]))
+    h = Harness(make_task([], reason="checkin"))
     h.to_state("SEARCHING")
     h.tick()
     h.run_until(lambda: h.slot.done, step=1.0)
@@ -106,7 +101,7 @@ def test_resolved_doses_are_skipped_and_never_prompted():
     h.see(identity_status="verified", recorded=RECORDED)
     h.tick()
     h.tick()
-    assert h.slot.state == "POST_SLOT_OBSERVE"
+    assert h.slot.state == "WIND_DOWN"
     assert [c for c in h.clips.played if c.startswith("med_prompt")] == ["med_prompt:20"]
     assert h.slot.outcomes == {1: "already_resolved", 2: "recorded", 3: "already_resolved"}
 
@@ -133,7 +128,7 @@ def test_dose_resolved_between_prompts_is_not_prompted():
     h.see(identity_status="verified", recorded=RECORDED)
     h.tick()
     h.tick()
-    assert h.slot.state == "POST_SLOT_OBSERVE"
+    assert h.slot.state == "WIND_DOWN"
     assert h.slot.outcomes[2] == "already_resolved"
     assert [c for c in h.clips.played if c.startswith("med_prompt")] == ["med_prompt:10"]
 
@@ -214,7 +209,7 @@ def test_watch_timeout_plays_help_then_leaves_dose_pending():
     assert h.clips.played.count("help") == 1
 
 
-def test_head_is_held_still_while_watching_and_post_slot():
+def test_head_is_held_still_while_watching():
     h = Harness(make_task([dose(1)]))
     h.find_patient()
     scans_before = sum(call.startswith("look_around") for call in h.robot.calls)
@@ -227,11 +222,11 @@ def test_head_is_held_still_while_watching_and_post_slot():
     h.tick()
     h.run_until(lambda: h.slot.done)
     assert sum(call.startswith("look_around") for call in h.robot.calls) == scans_before
-    assert h.robot.calls.count("hold_head") >= 3   # found, prompt, post-slot
+    assert h.robot.calls.count("hold_head") >= 2   # found, prompt
 
 
 def test_wrong_person_while_searching_waits_and_never_prompts():
-    h = Harness(make_task([dose(1)]))
+    h = Harness(make_task([], reason="checkin"))
     h.to_state("SEARCHING")
     h.tick()
     h.see(identity_status="mismatch")
@@ -259,11 +254,11 @@ def test_prompt_waits_for_verification_in_the_dose_session():
     h.tick()
     h.see(identity_status="mismatch")
     h.tick()
-    h.tick(21)
-    assert h.clips.played[-1] == "waiting_for_patient"
+    h.tick(29.99)
+    assert h.slot.state == "MED_PROMPT"
     assert not any(clip.startswith("med_prompt") for clip in h.clips.played)
-    h.tick(600)
-    assert h.slot.state == "WIND_DOWN"
+    h.tick(0.01)
+    assert h.slot.done and h.slot.result == "medicine_patient_absent"
     assert h.slot.outcomes == {1: "not_verified", 2: "not_verified"}
 
 
@@ -279,18 +274,14 @@ def test_wrong_person_while_watching_plays_waiting_clip():
 
 def test_extra_events_are_forwarded_once_per_event_id():
     h = Harness(make_task([dose(1)]))
-    h.find_patient()
-    h.verify_and_prompt()
-    h.see(identity_status="verified", recorded=RECORDED)
-    h.tick()
-    h.tick()   # post-slot observe session starts
-    assert h.slot.state == "POST_SLOT_OBSERVE"
+    h.to_state("SEARCHING")
+    h.tick()   # the search's observe session starts
     extra = [{"event_id": "x1", "decision": "uncertain", "confidence": 0.3, "frame_seq": 9}]
-    h.see(identity_status="verified", extra_events=extra)
+    h.see(identity_status="searching", extra_events=extra)
     h.app.fail["extra_event"] = [AppUnreachable("blip")]
     h.tick()
     h.tick()
-    h.see(identity_status="verified", extra_events=extra + [
+    h.see(identity_status="searching", extra_events=extra + [
         {"event_id": "x2", "decision": "confirmed", "confidence": 0.7, "frame_seq": 30}])
     h.tick()
     h.tick()
@@ -396,16 +387,25 @@ def test_busy_other_client_until_task_expiry_aborts():
     assert h.robot.calls[-1] == "sleep"
 
 
-def test_app_unreachable_for_10_seconds_fails_closed():
+def test_a_14_s_server_rebuild_never_ends_the_slot_but_31_s_without_the_server_fails_closed():
+    # 10 s until 19 Oct 2026: `docker compose up -d --build app` measured 13.7 s down (issue 8 of the resilience
+    # audit), so a rebuild during a slot put Reachy to sleep without a word.
     h = Harness(make_task([dose(1)]))
     h.find_patient()
     h.verify_and_prompt()
     h.app.unreachable_since = h.clock.t
     h.stream.errors.append(AppUnreachable("landmarks failed"))
-    h.tick(5)
+    h.tick(14)
+    assert not h.slot.done
+    h.app.unreachable_since = None                        # the rebuilt server answers again
+    h.tick()
+    assert not h.slot.done and h.slot.state == "WATCHING"
+    h.app.unreachable_since = h.clock.t
+    h.stream.errors.append(AppUnreachable("landmarks failed"))
+    h.tick(29)
     assert not h.slot.done
     posts = len(h.app.calls)
-    h.tick(5)
+    h.tick(2)                                             # 31 s
     assert h.slot.done and h.slot.result == "app_unreachable"
     assert h.robot.calls[-1] == "sleep" and h.stream.attached is None
     assert len(h.app.calls) == posts                     # no app calls while failing closed
@@ -465,7 +465,8 @@ def test_task_gone_on_reread_stops_without_status():
 def test_illegal_status_transition_is_logged_not_fatal():
     h = Harness(make_task([dose(1)]))
     h.app.fail["task_status"] = [SessionLost(status=409, detail="illegal transition")]
-    h.to_state("ANNOUNCE")
+    h.to_state("SEARCHING")
+    h.tick()
     assert not h.slot.done and h.slot.status == "searching"
 
 
@@ -509,17 +510,22 @@ def test_a_search_whose_camera_is_unavailable_ends_as_not_found_with_the_reason(
     h.to_state("SEARCHING")
     h.tick()                                              # the search session streams
     h.stream.camera.state = "stalled"                     # recovering: the search goes on
-    h.tick(5)
+    h.tick(2)
     h.stream.camera.state = "recovering"
-    h.tick(5)
+    h.tick(2)
     assert not h.slot.done and h.slot.state == "SEARCHING"
     played = list(h.clips.played)
     h.stream.camera.state = "unavailable"                 # the watchdog gave up
     h.tick(0.5)
-    assert h.slot.done and h.slot.result == "camera_unavailable"
+    reason = "camera_unavailable"
+    if h.slot.task.get("doses"):
+        assert not h.slot.done
+        h.tick(26)
+        reason = "medicine_patient_absent"
+    assert h.slot.done and h.slot.result == reason
     assert h.statuses() == ["searching", "not_found"]
     assert h.app.named("task_status")[-1] == ("task_status", "not_found",
-                                              {"reason": "camera_unavailable", "outcomes": {}})
+                                              {"reason": reason, "outcomes": {}})
     assert ("monitor_end", "s1") in h.app.calls and h.robot.calls[-1] == "sleep"
     assert h.clips.played == played                       # nothing extra said
     assert h.app.named("confirmation") == []

@@ -45,6 +45,23 @@ class Mini:
         self.media_released = False
 
 
+def test_cancelled_search_audio_cannot_play_after_the_patient_is_found(tmp_path):
+    from medcare_reachy.bridge.speech import write_wav
+    mini = Mini(Media())
+    robot = ReachyRobot.attach(mini)
+    path = tmp_path / "search.wav"
+    write_wav(path, np.full(160, .25, np.float32), 16000)
+    assert robot.play_clip(path, False, lambda: True) is False
+    assert mini.media.calls == [] and mini.media.pushed == []
+    robot._quiet_at = time.monotonic() + 30
+    robot.stop_clip()
+    assert mini.media.audio.cleared == 1
+    assert robot._quiet_at <= time.monotonic()
+    assert "stop_playing" not in mini.media.calls  # microphone remains available
+    assert robot.play_clip(path, False, lambda: False) is True
+    assert mini.media.calls == ["start_playing"]
+
+
 def test_the_live_chat_starts_the_speaker_once_and_pushes_its_blocks_as_they_are():
     mini = Mini(Media())
     robot = ReachyRobot.attach(mini)
@@ -142,3 +159,46 @@ def test_a_gap_the_sdk_resyncs_by_itself_is_not_filled_and_a_flush_anchors_afres
     robot.push_audio(np.zeros(320, np.float32))
     assert robot._live_next_at == pytest.approx(200.02, abs=1e-6)
     assert ReachyRobot.attach(Mini(Media())).fill_live_audio() == 0.0   # nothing pushed yet: nothing to fill
+
+
+# ── the chat's speaker lead (0.18.8, live.SPEAKER_LEAD_SECONDS) ──
+def test_the_next_clip_also_waits_for_what_the_chat_pushed_ahead():
+    """0.18.8: a chat with the speaker lead ends with sound still on the SDK's timeline beyond its last block; the next
+    clip's start_playing() would put its timestamps before them, so it waits for those too. Just in time: as before."""
+    mini = Mini(Media())
+    robot = ReachyRobot.attach(mini)
+    clock = [100.0]
+    robot._now = lambda: clock[0]
+    robot.start_live_audio()
+    for _ in range(16):                                      # 0.32 s pushed at once: the last block starts at 100.30
+        robot.push_audio(np.full(320, 0.25, np.float32))
+    before = time.monotonic()
+    robot.stop_live_audio()
+    assert robot._quiet_at == pytest.approx(before + LIVE_TAIL_SECONDS + 0.30, abs=0.05)
+    robot = ReachyRobot.attach(Mini(Media()))
+    robot._now = lambda: clock[0]
+    robot.start_live_audio()
+    robot.push_audio(np.full(320, 0.25, np.float32))         # just in time: the block being played is the last
+    before = time.monotonic()
+    robot.stop_live_audio()
+    assert before + LIVE_TAIL_SECONDS <= robot._quiet_at <= before + LIVE_TAIL_SECONDS + 0.05
+
+
+def test_the_idle_moves_wait_counts_from_when_the_chats_sound_is_heard():
+    """0.18.8: a block with sound pushed ahead is heard at its place on the SDK's timeline; the idle moves' wait
+    (IDLE_AFTER_SOUND_SECONDS) counts from then, not from the push. Silence never moves it."""
+    mini = Mini(Media())
+    robot = ReachyRobot.attach(mini)
+    clock = [100.0]
+    robot._now = lambda: clock[0]
+    robot.start_live_audio()
+    before = time.monotonic()
+    robot.push_audio(np.full(320, 0.25, np.float32))         # heard now
+    assert before <= robot._sound_at <= time.monotonic()
+    for _ in range(14):                                      # 0.28 s more at once: the last starts 0.30 s from now
+        robot.push_audio(np.zeros(320, np.float32))
+    robot.push_audio(np.full(320, 0.25, np.float32))
+    assert robot._sound_at == pytest.approx(time.monotonic() + 0.30, abs=0.05)
+    sound_at = robot._sound_at
+    robot.push_audio(np.zeros(320, np.float32))              # silence: no change
+    assert robot._sound_at == sound_at

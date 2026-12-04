@@ -124,6 +124,96 @@ def test_on_robot_landmarks_switch_to_streamed_frames_when_emotion_falls_back():
     asyncio.run(scenario())
 
 
+def test_a_dose_focus_scores_nothing_on_the_robot_and_never_counts_as_the_robot_too_slow():
+    """focus() (robot app 0.18.3) outside the dose's emotion window (FakeEmotion has none open): the server scores the
+    verified face on the streamed frames; the robot's own model rests, the governor sees no missed score, and the
+    robot scores again once the focus ends."""
+    clock = Clock()
+    emotion = FakeEmotion({"face_index": None, "probabilities": {"sad": 1.0}})
+    governor = ComputeGovernor("auto", clock=clock)
+    stream, app = server_stream(emotion, governor, clock)
+
+    async def scenario():
+        stream.attach({"session_id": "s1", "generation": "g1"})
+        for focus in ("search", "intake"):
+            stream.focus(focus)
+            await run(stream, clock, 30)                    # 2 s of verified frames
+            assert emotion.calls == [] and all(frame[5] is None for frame in app.frames)
+            assert stream.emotion_compute() == "laptop"
+            assert stream.emotion_status()["compute"] == "laptop" and focus in stream.emotion_status()["reason"]
+        assert governor.compute == "robot" and governor.fallbacks == 0 and governor.share() is None
+        stream.focus(None)
+        await run(stream, clock, 12)
+
+    asyncio.run(scenario())
+    assert emotion.calls and stream.emotion_compute() == "robot"
+    assert any(frame[5] is not None for frame in app.frames)
+
+
+def test_the_watch_keeps_the_robots_face_samples_so_the_dose_summary_has_a_reading():
+    """The dose's emotion summary (session._mood_evidence -> evidence.emotion) gets its reading only from the robot's
+    face samples: the server's /monitor/frame ignores the robot's score and feeds none of its own back, yet builds
+    family's mood line from that summary's top and confidence (dose_report.emotion_note, at 0.5 or more). Under the
+    intake focus the robot rests in the medicine prompt and scores the face in the watch (the engine's begin() ..
+    end(), which the slot session opens on WATCHING), at most every EMOTION_INTERVAL, then rests again."""
+    from medcare_reachy.bridge.tests.test_multimodal import make_engine
+
+    clock = Clock()
+    mood, model = make_engine()
+    model.emotion = "sad"
+    governor = ComputeGovernor("auto", clock=clock)
+    stream, app = server_stream(mood, governor, clock)
+
+    async def scenario():
+        stream.attach({"session_id": "s1", "generation": "g1"})
+        stream.focus("intake")                          # MED_PROMPT: the dose's window is not open yet
+        await run(stream, clock, 15)
+        assert model.calls == [] and stream.emotion_compute() == "laptop"
+        mood.begin(949)                                 # WATCHING
+        await run(stream, clock, 30)                    # 2 s of verified frames
+        assert stream.emotion_compute() == "robot" and stream.emotion_status()["compute"] == "robot"
+        watched = len(model.calls)
+        mood.end()                                      # left WATCHING: the next dose's MED_PROMPT
+        await run(stream, clock, 15)
+        assert len(model.calls) == watched and stream.emotion_compute() == "laptop"
+        return watched
+
+    watched = asyncio.run(scenario())
+    assert 4 <= watched <= 5                            # 2 s at most every 0.5 s
+    summary = mood.summary()
+    assert summary["intk_id"] == 949 and summary["samples"] == watched and summary["modalities"]["face"] == watched
+    assert summary["top"] == "sad" and summary["confidence"] >= 0.5
+    assert governor.compute == "robot" and governor.fallbacks == 0
+
+
+def test_on_robot_landmarks_stream_frames_under_a_dose_focus():
+    """With landmarks on the robot the server scores no emotion: a focus streams frames so the laptop does it all."""
+    clock = Clock()
+
+    class BothApps(StreamApp, FrameAppWithEmotion):
+        def __init__(self):
+            StreamApp.__init__(self)
+            FrameAppWithEmotion.__init__(self)
+
+    app = BothApps()
+    emotion = FakeEmotion()
+    stream = MonitorStream(app, StreamCamera(), Engine(), clock=clock, run_blocking=inline,
+                           encode=lambda frame: b"jpg", stream_encode=lambda frame: b"jpg",
+                           emotion=emotion, governor=ComputeGovernor("robot", clock=clock))
+
+    async def scenario():
+        stream.attach({"session_id": "s1", "generation": "g1"})
+        stream.focus("intake")
+        await run(stream, clock, 10)
+        assert app.frames and not app.landmarks and emotion.calls == []
+        stream.focus(None)
+        frames = len(app.frames)
+        await run(stream, clock, 10)
+        assert app.landmarks and len(app.frames) == frames
+
+    asyncio.run(scenario())
+
+
 def test_pinned_laptop_mode_never_scores_on_the_robot():
     clock = Clock()
     emotion = FakeEmotion()

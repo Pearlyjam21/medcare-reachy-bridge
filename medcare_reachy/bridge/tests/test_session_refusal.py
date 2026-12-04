@@ -48,7 +48,7 @@ def test_every_refused_dose_is_explained_once_and_the_slot_winds_down():
     h.tick()
     h.tick()
     assert h.speaker.said == [NOT_DUE, TOO_SOON_SPEECH, EXPIRED]
-    assert h.slot.state == "POST_SLOT_OBSERVE" and prompts(h) == []
+    assert h.slot.state == "WIND_DOWN" and prompts(h) == []
     h.run_until(lambda: h.slot.done)
     assert h.slot.result == "completed"
     assert h.app.named("task_status")[-1][2] == {
@@ -119,7 +119,7 @@ def test_refused_after_a_camera_event_is_explained_and_nothing_more_is_filed():
     h.tick()
     assert len(h.app.named("confirmation")) == 1 and h.slot.outcomes[1] == "daily_max_reached"
     assert h.speaker.said == [TOO_SOON_SPEECH] and "confirm_with_caregiver" not in h.clips.played
-    assert h.slot.state == "POST_SLOT_OBSERVE"
+    assert h.slot.state == "WIND_DOWN"   # a refused dose is never waited for: family were told by the server
     h.run_until(lambda: h.slot.done)
     assert len(h.app.named("confirmation")) == 1 and len(h.speaker.said) == 1
 
