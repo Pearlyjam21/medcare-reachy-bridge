@@ -30,13 +30,14 @@ FETCH_SECONDS = 20.0   # one fetch at most, as a medicine clip's (session.MED_CL
 # confidence (intake_low, intake_mid, intake_high). CONTRACT3 adds the line when the answer says the patient has not
 # eaten yet (meal_not_yet, per patient). The wake call (robot app 0.18.6) adds wake_ack, 「我在，有什麼事嗎？」: the live
 # chat's `ready` names it (clip {id: wake_ack, key}) when 小慈 woke for its name (bridge/session.py fetches it at the
-# wake, so its key is the server's).
+# wake, so its key is the server's). On 4 Dec 2026 refuse_encourage joins these kept copies: one encouragement
+# after the patient's first refusal, with the same fallback as family_not_taken.
 LINE_IDS = ("checkin_greeting", "opening", "reminder_lead", "repeat", "helpline", "rest", "medicine", "wind_down",
             "wake_greeting", "reminder", "searching", "waiting_for_patient", "waiting_for_tablet", "say_when_done",
             "med_prompt_generic", "already_taken", "confirm_with_caregiver", "help", "thanks", "ack", "thinking_1",
             "thinking_2", "thinking_3", "family_no_answer", "retry_limit",
             "not_patient", "dose_search", "family_not_taken", "family_taken", "meal_check", "intake_low", "intake_mid", "intake_high",
-            "wake_ack", "meal_not_yet", "demo_patient_call", "medicine_not_found", "medicine_invitation")
+            "wake_ack", "meal_not_yet", "demo_patient_call", "medicine_not_found", "medicine_invitation", "refuse_encourage")
 
 
 class LineCache:

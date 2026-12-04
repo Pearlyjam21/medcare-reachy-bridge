@@ -224,6 +224,10 @@ FAMILY_TAKEN = {"zh-TW": "家人确认您已经吃药了，拍拍手！您越来
 FAMILY_NO_ANSWER = {"zh-TW": "家人还没有回复，请先不要再吃一次哦。",
                     "en": "Your family hasn't answered yet. Please don't take it again for now."}
 RETRY_LIMIT = {"zh-TW": "我请家人来帮忙您吃药哦。", "en": "I'll ask your family to help you with your medicine."}
+REFUSE_ENCOURAGE = {
+    "zh-TW": "沒關係，我們慢慢來。這個藥對您的身體很重要，我陪您一起吃，好嗎？",
+    "en": "That's all right, let's take it slowly. This medicine matters for your health. Shall we take it together?",
+}
 FAMILY_POLL_SECONDS = 3.0       # AWAIT_FAMILY: how often Reachy asks the server for family's LINE answer ...
 FAMILY_WAIT_SECONDS = 120.0     # ... for at most this long, then FAMILY_NO_ANSWER
 FAMILY_RETRY_LIMIT = 2          # a dose family say is not taken is prompted and watched again at most this often
@@ -415,6 +419,8 @@ class SlotSession:
         self.done = False
         self.result: str | None = None
         self.outcomes: dict[int, str] = {}
+        self.refusals: dict[int, int] = {}   # patient refusals, kept across retries of the same dose
+        self.quiet_resolved = False
         self.index = 0
         self.monitor: dict | None = None
         self.monitor_key: tuple | None = None
@@ -973,7 +979,7 @@ class SlotSession:
                 if self.awaiting:
                     self._after_last_dose()   # AWAIT_FAMILY: a dose waiting for family is no dose already taken
                 else:
-                    self._go(ALREADY_TAKEN)
+                    self._resolved_visit()
                 return
             listen = await self._meal_check()
             self.index = 0
@@ -1415,6 +1421,20 @@ class SlotSession:
             if now - self.done_at >= DONE_GRACE:
                 await self._patient_claim(dose, latest)
             return   # the patient says they finished: give the camera a moment to resolve the dose first
+        if self._may_listen() and self.voice.take_refusal(self.since):
+            # 4 Dec 2026: one encouragement per dose, then ask family to help. Camera results and finished words
+            # above still win; refusing never confirms intake or closes the dose on the server. _file_event is
+            # best effort, including an older server's 422 for patient_refused, just as for a dose left pending.
+            intk_id = dose["intk_id"]
+            self.refusals[intk_id] = self.refusals.get(intk_id, 0) + 1
+            if self.refusals[intk_id] == 1:
+                await self._family_line("refuse_encourage", self._line(REFUSE_ENCOURAGE))
+            else:
+                self.outcomes[intk_id] = "refused"
+                await self._file_event(dose, "patient_refused", latest)
+                await self._family_line("retry_limit", self._line(RETRY_LIMIT))
+                self._next_dose()
+            return
         if self._walked_away(latest.get("identity_status"), now):
             self.outcomes[dose["intk_id"]] = "left_pending"
             await self._file_event(dose, "patient_left", latest)
@@ -2265,7 +2285,7 @@ class SlotSession:
         elif not self.family_round:   # none of them was family's to answer
             self._end_chat_events()
             if all(self.outcomes.get(dose["intk_id"]) == "already_resolved" for dose in self.doses):
-                self._go(ALREADY_TAKEN)   # as when the search finds nothing to prompt
+                self._resolved_visit()   # as when the search finds nothing to prompt
             else:
                 self._after_family()
         elif all(status == "confirmed" for status in self.family_round.values()) \
@@ -2374,6 +2394,14 @@ class SlotSession:
         self._end_chat_events()   # what the camera saw while Reachy waited is never sent to family
         self._go(CHECKIN if self._may_chat() else WIND_DOWN)
 
+    def _resolved_visit(self) -> None:
+        """4 Dec 2026: resolved is not necessarily taken (dose 1699 was skipped but got praised). Both the search
+        and a family poll with no request use the same rule: every dose must really be taken before praising the
+        visit. Otherwise rest quietly, without a check-in or a closing line; pending confirmation is not proof of
+        intake either. An empty visit has nothing to praise."""
+        self.quiet_resolved = not (self.doses and all(dose.get("intake_stats") == "taken" for dose in self.doses))
+        self._go(WIND_DOWN if self.quiet_resolved else ALREADY_TAKEN)
+
     async def _already_taken(self):
         await self._play("already_taken")
         self._go(WIND_DOWN)
@@ -2428,7 +2456,7 @@ class SlotSession:
         said: _meal_not_eaten), nor after a live chat the patient ended with their goodbye (GPT-Live answers it; a closing
         line on top would be one too many). After every other ending, a risk included, it plays."""
         ending = self.outcomes.get("checkin")
-        if ending in COMPANION_ENDINGS or self.meal_not_yet_said:
+        if ending in COMPANION_ENDINGS or self.meal_not_yet_said or self.quiet_resolved:
             return False
         if self.outcomes.get("family") == "confirmed" and ending is None:
             return False   # Reachy has just cheered and praised (AWAIT_FAMILY), and no check-in followed

@@ -674,12 +674,12 @@ def test_a_leased_task_with_a_dose_this_task_sent_to_family_is_resumed_too():
     assert h.slot.state == "SEARCHING" and no_opening(h)
 
 
-def test_a_fresh_task_whose_dose_waits_for_a_request_of_the_app_opens_and_says_already_taken_as_before():
+def test_a_fresh_task_whose_dose_waits_for_a_request_of_the_app_ends_quietly():
     h = resumed([dose(1, stats="pending_confirmation")], status="leased")   # no request on this task
     h.find_patient()
     assert h.speaker.synthesised == [DOSE_SEARCH_MATCHA.format(name="王小明")]
     h.run_until(lambda: h.slot.done)
-    assert h.clips.played[-2:] == ["already_taken", "wind_down"]
+    assert "already_taken" not in h.clips.played and "wind_down" not in h.clips.played
 
 
 @pytest.mark.parametrize("answer", ["confirmed", "denied", "expired", None])
@@ -784,15 +784,15 @@ def test_a_dose_the_tasks_newest_request_does_not_hold_is_read_by_its_status_on_
         assert h.slot.outcomes["family"] == "confirmed"
 
 
-def test_a_resumed_dose_whose_first_read_failed_and_that_has_no_request_is_already_taken_at_the_next_poll():
+def test_a_resumed_dose_whose_first_read_failed_and_that_has_no_request_ends_quietly_at_the_next_poll():
     h = resumed([dose(1, stats="pending_confirmation")])   # in progress; the request is the app's, none on this task
     h.app.polls_down = 1   # the look-up for the task's request fails
     h.find_patient()
     assert h.slot.state == "AWAIT_FAMILY" and h.slot.awaiting == {1: None}
     h.tick()   # the next poll: {"status": "none"}, no request on this task at all
-    assert h.slot.state == "ALREADY_TAKEN" and h.slot.awaiting == {} and h.slot.outcomes == {1: "already_resolved"}
+    assert h.slot.state == "WIND_DOWN" and h.slot.awaiting == {} and h.slot.outcomes == {1: "already_resolved"}
     h.run_until(lambda: h.slot.done)
-    assert h.speaker.said == [] and h.clips.played == ["already_taken", "wind_down"]
+    assert h.speaker.said == [] and h.clips.played == []
     assert h.clock.monotonic() - h.slot.since < session_module.FAMILY_WAIT_SECONDS
 
 
@@ -809,12 +809,12 @@ def test_a_resumed_dose_whose_request_cannot_be_read_waits_rather_than_being_cal
     assert h.slot.outcomes[1] == "family_confirmed"
 
 
-def test_a_resumed_dose_with_no_request_on_this_task_is_already_taken_as_before():
+def test_a_resumed_dose_with_no_request_on_this_task_ends_quietly():
     h = resumed([dose(1, stats="pending_confirmation")])   # in progress, but the request is the app's
     h.find_patient()
-    assert h.slot.state == "ALREADY_TAKEN" and h.slot.awaiting == {} and h.speaker.said == []
+    assert h.slot.state == "WIND_DOWN" and h.slot.awaiting == {} and h.speaker.said == []
     h.run_until(lambda: h.slot.done)
-    assert h.clips.played == ["already_taken", "wind_down"]
+    assert h.clips.played == []
 
 
 def test_a_restart_during_the_wait_resumes_the_wait_on_the_same_request():

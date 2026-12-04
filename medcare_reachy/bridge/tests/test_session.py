@@ -81,14 +81,14 @@ def test_search_scans_head_plays_searching_clip_and_times_out_as_not_found():
     assert ("monitor_end", "s1") in h.app.calls and h.robot.calls[-1] == "sleep"
 
 
-def test_all_doses_resolved_when_found_plays_already_taken_and_winds_down():
+def test_mixed_resolved_doses_when_found_end_quietly():
     h = Harness(make_task([dose(1), dose(2), dose(3)]))
     for intk_id, stats in ((1, "taken"), (2, "pending_confirmation"), (3, "skipped")):
         h.app.dose(intk_id)["intake_stats"] = stats   # e.g. taken in the app before Reachy found the patient
     h.find_patient()
-    assert h.slot.state == "ALREADY_TAKEN"
+    assert h.slot.state == "WIND_DOWN"
     h.run_until(lambda: h.slot.done)
-    assert h.clips.played[-2:] == ["already_taken", "wind_down"]
+    assert "already_taken" not in h.clips.played and "wind_down" not in h.clips.played
     assert [c for c in h.app.named("monitor_start") if c[1] == "dose"] == []
     assert h.statuses() == ["searching", "in_progress", "completed"]
 

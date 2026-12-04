@@ -2,7 +2,7 @@
 
 The slot session turns listening on only while a dose is watched (robot_microphone consent) or during a check-in
 conversation (all check-in consents), and mutes it while the robot speaks. Audio stays in memory: silero VAD cuts
-speech segments and Whisper Base turns each into text. In "done" mode only whether a "finished" phrase was heard
+speech segments and Whisper Base turns each into text. In "done" mode only whether a "finished" phrase or refusal was heard
 leaves this module, and when the patient stopped speaking (`heard_pause()`: Reachy says 「嗯」 while Whisper, ~12 s on
 the Pi, decodes); in "chat" mode the transcript is handed to the session, which sends that text (never audio) to
 the server. Nothing is stored here, and nothing the patient said is logged.
@@ -120,7 +120,7 @@ def _thinking_form(words: str) -> str:
 # A phrase counts only when punctuation, a space or the end follows it, so a word the patient said right after it
 # stays whole: 「我想想看我想死…」 keeps its 想死.
 THINKING_LEAD = re.compile(r"^(?:%s)(?=[\W_]|$)[\W_]*" % "|".join(map(_thinking_form, THINKING_FORMS)))
-# "done" has no echo guard (the patient's claim repeats the prompt, which ends with 「我吃完了」 itself), so it keeps
+# "done" claims have no echo guard (the prompt ends with 「我吃完了」 itself), so the mode keeps
 # the longer tail: Reachy's own "我吃完了" must never be heard as the patient saying it. "meal" has the chat's tail and
 # echo guard: the answer to 「您有吃飯了嗎？」 often comes at once.
 DONE_MUTE_TAIL_SECONDS = 0.8
@@ -315,9 +315,26 @@ def done_phrase(text: str | None) -> str | None:
     return next((word for word in DONE_WORDS if word in text), None)
 
 
+def refusal_phrase(text: str | None) -> bool:
+    """4 Dec 2026: a watched patient's refusal, in either Chinese script or English. Food is not medicine, and
+    finished words and 'not yet' are not refusals. Bare 不要 / 我不要 / 不想 count only as the whole utterance.
+    This decides only the words; the listener still checks consent, the patient's presence, muting and echo before
+    handing a refusal to the visit. No transcript is kept or logged."""
+    words = (text or "").lower().replace("’", "'").translate(_MEAL_FOLD)
+    plain = _plain(words)
+    if any(word in plain for word in ("饭", "食物", "早餐", "午餐", "晚餐", "点心", "零食", "吃完", "吃过", "吃好")) \
+            or re.search(r"\b(?:food|meal|breakfast|lunch|dinner|snack|finished)\b|\btook it\b", words):
+        return False
+    return (plain in ("不要", "我不要", "不想")
+            or any(word in plain for word in ("不想吃", "不要吃", "我不吃", "不吃药", "不吃了", "吃不下"))
+            or bool(re.search(r"\bi\s+(?:don't\s+want\s+to|won't\s+take)\b|\bno\s*,?\s*thanks\b", words)))
+
+
 def done_decision(text: str | None) -> str:
     """What `done_phrase` made of a transcript, for the listener's log line (never the words): "accepted <word>",
-    "negation" (a finished word a negation voided) or "no finished word"."""
+    "negation" (a finished word a negation voided), "refusal" or "no finished word"."""
+    if refusal_phrase(text):
+        return "refusal"
     word = done_phrase(text)
     if word is not None:
         return f"accepted {word}"
@@ -543,6 +560,7 @@ class DoneListener:
         self._holds = 0
         self._released_at = float("-inf")   # when the robot last stopped speaking (listening resumes after a tail)
         self._heard: tuple[float, str] | None = None
+        self._refusals: list[float] = []
         self._answer: tuple[str | None, str] | None = None   # meal: (meal_answer of the first utterance, its source)
         self._mode = "done"
         self._segments: list[_Heard] = []
@@ -583,6 +601,7 @@ class DoneListener:
             if (active and not self._active) or mode != self._mode:
                 self._active_since = self.clock()
                 self._heard = self._answer = None
+                self._refusals = []
                 self._segments = []
                 self._echo_dropped = self._unseen_dropped = 0
                 self._pause = self._ack = self._carry = None
@@ -657,6 +676,16 @@ class DoneListener:
         with self._lock:
             return self._answer if self._mode == "meal" else None
 
+    def take_refusal(self, since: float) -> bool:
+        """Consume one refusal from this watch, once only. Separate utterances still count when decoded between
+        ticks; a new watch or listening mode forgets the old ones, so they cannot refuse the next dose."""
+        with self._lock:
+            self._refusals = [heard for heard in self._refusals if heard >= since]
+            if not self._refusals:
+                return False
+            self._refusals.pop(0)
+            return True
+
     def listening_since(self) -> float | None:
         """"meal": when listening for the answer began, or will begin: the later of set_active() and the end of the
         tail after Reachy last spoke (the question). None in another mode, and while not listening (inactive, Reachy
@@ -673,8 +702,8 @@ class DoneListener:
             return self._mode == "meal" and (self._speech or self._decoding or self._answer is not None)
 
     def note_spoken(self, text: str | None) -> None:
-        """Chat and meal: what Reachy is saying, so that hearing it back through the microphone isn't taken for the
-        patient."""
+        """What Reachy is saying: chat, meal and (4 Dec 2026) done-mode refusals drop these words heard back through
+        the microphone. Finished claims still use the longer mute tail, since their prompt invites those words."""
         with self._lock:
             self._spoken = _plain(text)
 
@@ -1077,6 +1106,13 @@ class DoneListener:
                             self._echo_dropped += 1
                         else:
                             self._answer = (answer, "cloud" if source == "cloud" else "local")
+                elif refusal_phrase(text):
+                    # A refusal must be checked before done_phrase: 不吃了 contains the finished word 吃了.
+                    # The new encouragement uses note_spoken for its kept clip and its fallback alike.
+                    if self._is_echo((text or "").strip(), began):
+                        self._echo_dropped += 1
+                    else:
+                        self._refusals = (self._refusals + [self.clock()])[-MAX_QUEUED_SEGMENTS:]
                 elif (word := done_phrase(text)) is not None:
                     self._heard = (self.clock(), word)
                 done = self._mode == "done" and mode != "meal"
@@ -1146,13 +1182,13 @@ class DoneListener:
         return words
 
     def _is_echo(self, text: str, began: float) -> bool:
-        """Chat: a segment that only repeats what Reachy just said is its speaker heard through the microphone.
+        """Chat, meal and done-mode refusals: words repeating Reachy's last line are its speaker heard back.
 
         An echo is the tail of Reachy's own speech, so it starts before listening resumes or right after (`began`:
         when the segment's speech started); the patient repeating Reachy's words later on is kept.
         """
         heard, spoken = _plain(text), self._spoken
-        if self._mode == "meal":   # the server's copy of the question is Traditional, Matcha's words Simplified
+        if self._mode in ("meal", "done"):   # the server's copy is Traditional, STT may write Simplified
             heard, spoken = heard.translate(_MEAL_FOLD), spoken.translate(_MEAL_FOLD)
         if len(heard) < ECHO_MIN_CHARS or not spoken:
             return False

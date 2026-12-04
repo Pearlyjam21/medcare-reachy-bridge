@@ -233,6 +233,7 @@ the new ones.
 
 ## Status
 
+- **0.18.36** (4 Dec 2026): skipped doses end quietly; a patient's first refusal gets encouragement, a second asks family to help and leaves the dose open.
 - **0.18.35** (4 Dec 2026): that search looks straight ahead first and no longer opens with the medicine-time line.
 - **0.18.34** (4 Dec 2026): after family says a dose was not taken, the search for the patient has its own time (it kept the
   first search's clock and gave up at once).

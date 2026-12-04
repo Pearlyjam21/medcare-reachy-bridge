@@ -339,6 +339,7 @@ class FakeVoice:
         self.holds = 0
         self.max_holds = 0
         self.heard = None
+        self.refusals = []
         self.utterances = []
         self.spoken = []
         self.pause = None       # when the VAD released what the patient said (heard_pause; done mode: the latest)
@@ -357,6 +358,7 @@ class FakeVoice:
             if active:
                 self.modes.append(mode)
         if (active and not self.active) or mode != self.mode:   # as DoneListener: a new period forgets the answer
+            self.refusals = []
             self.meal, self.begun = None, False
             self.listen_from = self.clock.monotonic()
         self.active, self.mode = active, mode
@@ -447,6 +449,17 @@ class FakeVoice:
 
     def heard_since(self, since):
         return self.heard[1] if self.heard and self.heard[0] >= since else None
+
+    def refuse(self):
+        assert self.active and self.mode == "done" and self.holds == 0, "the listener is off"
+        self.refusals.append(self.clock.monotonic())
+
+    def take_refusal(self, since):
+        self.refusals = [heard for heard in self.refusals if heard >= since]
+        if not self.refusals:
+            return False
+        self.refusals.pop(0)
+        return True
 
 
 class FakeSpeaker:

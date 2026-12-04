@@ -81,7 +81,7 @@ def test_the_line_ids_are_every_line_the_server_renders_in_the_live_voice():
                         "say_when_done", "med_prompt_generic", "already_taken", "confirm_with_caregiver", "help",
                         "thanks", "ack", "thinking_1", "thinking_2", "thinking_3", "family_no_answer", "retry_limit",
                         "not_patient", "dose_search", "family_not_taken", "family_taken", "meal_check", "intake_low", "intake_mid",
-                        "intake_high", "wake_ack", "meal_not_yet", "demo_patient_call", "medicine_not_found", "medicine_invitation")
+                        "intake_high", "wake_ack", "meal_not_yet", "demo_patient_call", "medicine_not_found", "medicine_invitation", "refuse_encourage")
     clips = set(load_manifest()["clips"])
     assert clips <= set(LINE_IDS) and len(set(LINE_IDS)) == len(LINE_IDS)
 
