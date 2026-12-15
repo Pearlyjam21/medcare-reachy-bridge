@@ -215,17 +215,8 @@ class AppClient:
         """The server's spoken prompt for a medicine (services/med_clips.py): (WAV bytes, key), "unchanged" when
         `etag` still names the server's clip, or None when the server has none or cannot be reached (the robot then
         says its generic prompt). Never raises and never starts an outage."""
-        headers = {"If-None-Match": f'"{etag}"'} if etag else {}
-        try:
-            response = await self._http.get(f"/api/device/clips/med/{int(med_id)}", headers=headers,
-                                            params={"position": int(position), "language": language}, timeout=40.0)
-        except httpx.HTTPError:
-            return None
-        if response.status_code == 304:
-            return "unchanged"
-        if response.status_code != 200 or not response.content:
-            return None
-        return response.content, response.headers.get("ETag", "").strip('"')
+        return await self._conditional_get(f"/api/device/clips/med/{int(med_id)}",
+                                           {"position": int(position), "language": language}, etag, None)
 
     async def line_clip(self, line_id: str, language: str, etag: str | None = None):
         """One of Reachy's own lines in the server's live voice (services/voice_lines.py, bridge/lines.py): (WAV
@@ -233,16 +224,21 @@ class AppClient:
         serve now (404: no live voice, an unknown id, or a per-patient line without check-in consent; the robot drops
         its copy), or None when the server cannot be reached or fails (the robot keeps what it has). Never raises and
         never starts an outage."""
+        return await self._conditional_get(f"/api/device/clips/line/{line_id}",
+                                           {"language": language}, etag, "missing")
+
+    async def _conditional_get(self, path: str, params: dict, etag: str | None, missing):
+        """Shared clip cache response handling; each caller chooses its 404 result."""
         headers = {"If-None-Match": f'"{etag}"'} if etag else {}
         try:
-            response = await self._http.get(f"/api/device/clips/line/{line_id}", headers=headers,
-                                            params={"language": language}, timeout=40.0)
+            response = await self._http.get(path, headers=headers,
+                                            params=params, timeout=40.0)
         except httpx.HTTPError:
             return None
         if response.status_code == 304:
             return "unchanged"
         if response.status_code == 404:
-            return "missing"
+            return missing
         if response.status_code != 200 or not response.content:
             return None
         return response.content, response.headers.get("ETag", "").strip('"')
@@ -293,13 +289,15 @@ class AppClient:
         PCM16 mono 16 kHz) to POST /api/device/wake, with `language`, the spotter's `word` and `request_id` (the same
         on a retry). A wake.WakeAnswer: the status, the body's detail, a 429's Retry-After (seconds) and a 200's
         task_id; status None when no answer came within WAKE_CONNECT_TIMEOUT / WAKE_READ_TIMEOUT (detail: the
-        failure's name). Never raises, never starts an outage, and never logs the audio."""
+        failure's name). Without audio it says `touch`: a pat on the head (wake.TOUCH). Never raises, never starts an
+        outage, and never logs the audio."""
         from medcare_reachy.bridge.wake import WakeAnswer
 
         try:
             response = await asyncio.wait_for(self._http.post(
                 "/api/device/wake", content=bytes(pcm16),
-                params={"language": language, "word": word, "request_id": request_id},
+                params={"language": language, "word": word, "request_id": request_id,
+                        **({} if pcm16 else {"touch": "true"})},
                 headers={"Content-Type": "application/octet-stream"},
                 timeout=httpx.Timeout(WAKE_READ_TIMEOUT, connect=WAKE_CONNECT_TIMEOUT)),
                 WAKE_CONNECT_TIMEOUT + WAKE_READ_TIMEOUT + 1.0)
@@ -353,10 +351,12 @@ class AppClient:
             files={"file": ("frame.jpg", jpeg, "image/jpeg")})
 
     # ── check-in conversation (text only: speech is turned into text on the robot) ──
-    async def conversation_start(self, task_id: str, language: str, companion: bool = False) -> dict:
+    async def conversation_start(self, task_id: str, language: str, companion: bool = False, watch: bool = False) -> dict:
         """`companion`: a companion session (robot app 0.9.0), which the server ends only on a goodbye or a risk,
         never at its patient-turn limit. Sent only when true: an older server gets the same request as before."""
         body = {"task_id": task_id, "language": language, **({"companion": True} if companion else {})}
+        if watch:
+            body["watch"] = True
         return await self._request("POST", "/api/device/conversations", json=body)
 
     async def conversation_turn(self, conversation_id: str, text: str, metrics: dict | None = None) -> dict:

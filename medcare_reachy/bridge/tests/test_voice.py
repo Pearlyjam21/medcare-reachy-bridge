@@ -23,6 +23,83 @@ def test_done_phrase(text, word):
     assert done_phrase(text) == word
 
 
+@pytest.mark.parametrize("folded", [False, True])
+@pytest.mark.parametrize("text,word", [
+    ("好了好了", "好了好了"), ("好了，我吃完了", "好了"),
+    ("還沒好", None), ("好了嗎？", None), ("還沒好了好了", None), ("好了好了嗎？", None),
+])
+def test_repeated_done_and_questions_in_both_scripts(text, word, folded):
+    from medcare_reachy.bridge.voice import _MEAL_FOLD
+
+    assert done_phrase(text.translate(_MEAL_FOLD) if folded else text) == word
+
+
+@pytest.mark.parametrize("folded", [False, True])
+@pytest.mark.parametrize("particle", ["啦", "喔", "哦", "啊", "呀", "吧", "耶", "囉"])
+@pytest.mark.parametrize("template", ["好了好了{}", "好了{}好了{}"])
+def test_repeated_done_with_particles_in_both_scripts(particle, template, folded):
+    from medcare_reachy.bridge.voice import _MEAL_FOLD
+
+    text = template.format(particle, particle)
+    if folded:
+        text = text.translate(_MEAL_FOLD)
+    assert done_phrase(text) == text
+
+
+@pytest.mark.parametrize("text", [
+    "不好意思，我吃完了", "不好意思我吃完了", "沒問題，我吃完了", "我吃完了，不用擔心", "吃完了，沒事", "我不小心吃太快，吃完了",
+    "吞下去了", "我喝完了", "藥吃掉了", "都吃光了", "剛吞掉", "可以了", "好了", "OK了", "吃囉", "我吃晚了", "我吃玩了",
+    "I swallowed it", "yes I took them", "I already took my pill", "All gone"])
+def test_ways_to_say_the_medicine_was_taken(text):
+    """5 Dec 2026: any 不 or 沒 in the sentence hid the claim, and everyday ways to say it were not known."""
+    assert done_phrase(text)
+
+
+@pytest.mark.parametrize("text", [
+    "太好了", "水好了", "我準備好了", "要吃了", "該吃藥了", "我快吃完了", "等我吃完", "吃了嗎", "吃了沒", "吃完了沒有", "誰吃了",
+    "吃了一半", "昨天吃過了", "我吃完飯了", "我吃過飯了", "水喝完了", "這個吃完會想睡嗎", "我吃了，沒有", "吃不完", "almost done",
+    "Are you done", "when I'm finished", "I have not taken it"])
+def test_words_that_do_not_say_the_medicine_was_taken(text):
+    assert done_phrase(text) is None
+
+
+@pytest.mark.parametrize("text", [
+    "我吃過藥了，昨天吃的", "我吃过药了，昨天吃的", "吃完了，昨天晚上", "我昨天吃了", "前天吃過了", "前天吃过了",
+    "上次吃完了", "我吃完了，昨晚", "昨日，吃完了", "吃完了，大前天", "吃完了，上回", "之前，吃完了", "吃完了，以前",
+    "那天，吃完了", "I took it yesterday", "Finished, last night", "Last time, I finished", "I finished, the other day",
+    "I finished, LAST WEEK",
+])
+def test_another_time_voids_the_whole_claim(text):
+    from medcare_reachy.bridge.voice import done_decision
+
+    assert done_phrase(text) is None
+    assert done_decision(text) == "another day"
+
+
+@pytest.mark.parametrize("time_word", ["上個禮拜", "上个礼拜", "上個星期", "上个星期", "上個月", "上个月"])
+@pytest.mark.parametrize("template", ["{}，我吃完了", "我{}吃完了", "我吃完了，{}"])
+def test_another_time_in_either_script_and_any_clause(time_word, template):
+    assert done_phrase(template.format(time_word)) is None
+
+
+@pytest.mark.parametrize("text", [
+    "我吃完了", "剛剛吃完了", "刚刚吃完了", "我剛才吃過藥了", "我刚才吃过药了", "吃完了，謝謝", "吃完了，谢谢",
+    "早上吃完了", "I finished", "I finished just now", "Just now, I finished",
+])
+def test_current_dose_time_words_still_allow_a_claim(text):
+    assert done_phrase(text)
+
+
+@pytest.mark.parametrize("word", ["昨", "前天"])
+def test_another_time_words_have_one_pattern_owner(word):
+    import re
+    from medcare_reachy.bridge import voice
+
+    owners = [name for name, value in vars(voice).items()
+              if isinstance(value, re.Pattern) and word in value.pattern]
+    assert owners == ["_ANOTHER_TIME_ZH"]
+
+
 @pytest.mark.parametrize("text,words", [
     ("嗯", ""), ("嗯。", ""), ("嗯嗯，", ""), ("恩", ""), ("呃，嗯", ""), ("Mm-hmm.", ""), ("Hmm", ""), ("mhm", ""),
     ("嗯，活了", "活了"), ("嗯活了", "活了"), ("嗯 我吃过了", "我吃过了"), ("呃，嗯，我去散步了", "我去散步了"),
@@ -1033,3 +1110,120 @@ def test_a_listener_that_never_started_suspends_at_once(tmp_path):
     voice.suspend()
     voice.resume()
     assert time.monotonic() - started < 0.5
+
+
+@pytest.mark.parametrize("text, taken", [
+    ("我兒子也吃過這個藥", False), ("醫生說吃完要多喝水", False), ("我朋友吃了這個藥頭暈", False), ("她說她吃完了", False),
+    ("他吃完了", False), ("我媽媽吃了", False), ("狗吃掉了", False), ("my son took it", False), ("she's done", False),
+    ("你看我吃完了", True), ("藥我吃完了", True), ("我們都吃完了", True), ("我吃完了", True), ("I took it", True),
+    ("I'm done", True),
+    # Codex review of 5 Dec 2026: 其他 has a 他; a person who only says what the medicine is; how elders say "I"
+    ("我其他的藥吃完了", True), ("其他的都吃完了", True), ("醫生開的藥吃完了", True), ("護士說的藥吃了", True),
+    ("阿嬤吃完了", True), ("阿公吃好了", True), ("奶奶吃完了喔", True), ("他們吃完了", False)])
+def test_someone_elses_medicine_is_not_the_patients(text, taken):
+    """5 Dec 2026: talk of someone else taking a medicine counted as the patient's claim. The last person named before
+    the verb decides."""
+    assert bool(done_phrase(text)) is taken
+
+
+@pytest.mark.parametrize("mode,text", [("done", "我吃完了"), ("chat", "我早上去散步了"), ("meal", "我吃完了")])
+def test_transcription_failure_is_no_text_and_worker_keeps_listening(tmp_path, caplog, mode, text):
+    voice, mic, vad, _ = listener(tmp_path)
+    calls, observed = [], []
+
+    def transcribe(segment):
+        calls.append(1)
+        if len(calls) == 1:
+            raise ValueError("private words and audio must not be logged")
+        return text
+
+    voice._load = lambda models_dir, language: (vad, transcribe)
+    voice.cloud_stt = lambda segment, language: None
+    voice.on_segment = lambda segment, began, ended, words: observed.append(words)
+    caplog.set_level(logging.WARNING)
+    voice.set_active(True, mode=mode)
+    voice.start()
+    try:
+        mic.chunks = [np.zeros(VAD_WINDOW * 4, np.float32)]
+        assert wait_for(lambda: observed == [None] and not voice._decoding)
+        assert voice.heard_since(0) is None
+        assert voice.take_utterance_with_metrics() is None
+        if mode == "chat":
+            assert voice.heard_pause() is None
+        if mode == "meal":
+            assert voice.meal_heard() == (None, "local")
+            voice.set_active(False)
+            voice.set_active(True)   # the unanswered meal ends; done listening still works
+        mic.chunks = [np.zeros(VAD_WINDOW * 4, np.float32)]
+        if mode == "chat":
+            heard = take_when_ready(voice)
+            assert heard is not None and heard[0] == text
+        else:
+            assert wait_for(lambda: voice.heard_since(0) == "吃完")
+        assert observed == [None, text] and len(calls) == 2
+    finally:
+        voice.stop()
+    warnings = [record for record in caplog.records if record.levelno >= logging.WARNING]
+    assert len(warnings) == 1
+    assert warnings[0].levelno == logging.WARNING
+    assert warnings[0].getMessage() == f"transcription failed (mode={mode}, error=ValueError)"
+    assert warnings[0].exc_info is None
+    assert "private words" not in caplog.text and text not in caplog.text
+
+
+def test_transcription_failure_has_one_owner():
+    import ast
+    import inspect
+
+    tree = ast.parse(inspect.getsource(DoneListener))
+    owners = [method.name for method in tree.body[0].body if isinstance(method, ast.FunctionDef)
+              for node in ast.walk(method) if isinstance(node, ast.Call)
+              and isinstance(node.func, ast.Attribute) and node.func.attr == "_transcribe"]
+    assert owners == ["_decode_cut"]
+
+
+@pytest.mark.parametrize("text, expected, claim", [
+    ("Could you stay here?", "Could you stay here?", False),
+    ("Mm, could you stay?", "could you stay?", False),
+    ("I finished", None, True),
+    ("I took it yesterday", None, False),
+    ("Yesterday was sunny", None, False),
+    ("", None, False), ("...", None, False), ("123", None, False),
+    ("Mm-hmm.", None, False),
+])
+def test_done_mode_hands_only_real_non_claim_words_to_watch(tmp_path, text, expected, claim):
+    from medcare_reachy.bridge.voice import _MicClock
+
+    voice, mic, vad, texts = listener(tmp_path)
+    voice.set_active(True)
+    vad.segments.append(types.SimpleNamespace(samples=np.zeros(SAMPLE_RATE, np.float32)))
+    voice._decode_cut(vad, _MicClock(), voice.clock(), lambda segment: text)
+    assert voice.take_watch_words() == expected
+    assert voice.take_watch_words() is None
+    assert bool(voice.heard_since(float("-inf"))) == claim
+    assert voice.heard_pause() is not None   # the existing acknowledgement is unchanged
+
+
+def test_watch_words_keep_only_newest_and_forget_claims_and_new_listening_periods(tmp_path):
+    from medcare_reachy.bridge.voice import _MicClock, THINKING_FORMS
+
+    voice, mic, vad, texts = listener(tmp_path)
+    voice.set_active(True)
+
+    def decode(text):
+        vad.segments.append(types.SimpleNamespace(samples=np.zeros(SAMPLE_RATE, np.float32)))
+        voice._decode_cut(vad, _MicClock(), voice.clock(), lambda segment: text)
+
+    decode("First question")
+    decode("Second question")
+    assert voice.take_watch_words() == "Second question"
+    for form in THINKING_FORMS:
+        decode(form)
+        assert voice.take_watch_words() is None
+    decode("Another question")
+    decode("I finished")
+    assert voice.take_watch_words() is None
+    decode("Next question")
+    voice.set_active(False)
+    voice.set_active(True)
+    assert voice.take_watch_words() is None

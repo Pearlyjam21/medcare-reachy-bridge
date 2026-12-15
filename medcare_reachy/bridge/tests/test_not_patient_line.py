@@ -5,6 +5,7 @@ from pathlib import Path
 
 import pytest
 
+from medcare_reachy.bridge.media import MEDICINE_SCAN_MOVE_SECONDS
 from medcare_reachy.bridge.tests.fakes import Harness, dose, make_task
 
 
@@ -204,7 +205,9 @@ def test_scan_and_thirty_second_deadline_match_search_without_strangers():
         frame(h, .5, stranger=stranger)
         assert h.slot.done and h.slot.result == "medicine_patient_absent"
     movements = lambda h: [c for c in h.robot.calls if c.startswith(("look_around", "hold_head"))]
-    assert movements(searches[0]) == movements(searches[1])
+    alone, stranger = movements(searches[0]), movements(searches[1])
+    # The same sweep; the head only stood still while the stranger was checked (about 3 s, 0.18.27).
+    assert stranger == alone[:len(stranger)] and len(alone) - len(stranger) <= 3
     assert searches[0].statuses() == searches[1].statuses()
 
 
@@ -380,9 +383,9 @@ def test_stranger_line_survives_the_blocking_medicine_sweep(monkeypatch):
     holds still while a stranger is being checked; here every move costs 2 s of the clock, as on the robot."""
     h = searching()
 
-    def blocking_move(step, short=False):
+    def blocking_move(step, search_seconds=None):
         h.robot.calls.append(f"look_around:{step}")
-        h.clock.t += 2.0   # media.MEDICINE_SCAN_MOVE_SECONDS: the loop waits for the move
+        h.clock.t += MEDICINE_SCAN_MOVE_SECONDS[1]   # the gentlest step: the loop waits for the move
     monkeypatch.setattr(h.robot, "look_around", blocking_move)
     for _ in range(3):   # the stranger steps in 1.5 s into the search (22:30: 2 s), so a move falls inside the 3 s
         frame(h, stranger=False, identity="searching")

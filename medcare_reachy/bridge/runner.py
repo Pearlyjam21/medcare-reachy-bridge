@@ -5,11 +5,16 @@ import logging
 import math
 import statistics
 import time
+import threading
+from contextlib import asynccontextmanager
 from collections import deque
 
 from medcare_reachy.bridge import __version__
+from medcare_reachy.bridge.background_tasks import track_task
 from medcare_reachy.bridge.app_client import BridgeError, NotAuthorised
 from medcare_reachy.bridge.camera_watch import NOT_WORKING, CameraWatchdog
+from medcare_reachy.bridge.config import SERVER_FPS_MIN
+from medcare_reachy.bridge.media import camera_crop_box
 from medcare_reachy.bridge.microphone import control_url
 from medcare_reachy.bridge.multimodal.governor import LAPTOP, ComputeGovernor
 from medcare_reachy.bridge.session import (SlotSession, REST_AFTER_SECONDS, MEDICINE_SEARCH_TIMEOUT,
@@ -38,7 +43,6 @@ STREAM_JPEG_QUALITY = 70
 # camera's own timing jitters by a few ms, and a strict 1/15 s gate would drop every frame that came early.
 PACE_EARLY = 0.2
 FRAME_POLL_SECONDS = 0.005     # between reads that found no new frame (the SDK itself waits ~20 ms for one)
-SERVER_FPS_MIN = 12.0          # the server records only at >= 12 fps (app/services/monitor_service.py FPS_MIN)
 STALL_SECONDS = 0.25           # a longer gap between streamed frames makes the server call the stream degraded
 STALL_LOG_SECONDS = 1.0        # at most one stall line per this long (a broken camera would log every frame)
 STREAM_HEALTH_SECONDS = 30.0  # one summary per window, and the remaining window when the session ends
@@ -85,8 +89,7 @@ def encode_stream_jpeg(frame) -> bytes:
     from PIL import Image
 
     height, width = frame.shape[:2]
-    crop_width = min(width, int(height * 4 / 3))
-    x = (width - crop_width) // 2
+    x, crop_width = camera_crop_box(width, height)
     crop = np.ascontiguousarray(frame[:, x:x + crop_width])
     image = Image.frombuffer("RGB", (crop_width, height), crop, "raw", "BGR", 0, 1)
     factor = crop_width // STREAM_SIZE[0]
@@ -560,8 +563,7 @@ class MonitorStream:
 
     def _spawn(self, coro) -> None:
         task = asyncio.create_task(coro)
-        self._tasks.add(task)
-        task.add_done_callback(self._tasks.discard)
+        track_task(task, self._tasks)
 
     async def _send_landmarks(self, session, packet, seq, jpeg) -> None:
         try:
@@ -640,6 +642,9 @@ class Runner:
         self.handoff_at: float | None = None
         self.handoff_sleep: asyncio.Task | None = None
         self.slot: SlotSession | None = None
+        self._motion_lock = threading.RLock()
+        self._motion_holder = None
+        self._motion_users = 0
         self.timing_settings = {"medicine_search_seconds": MEDICINE_SEARCH_TIMEOUT,
                                 "medicine_retry_seconds": 10, "chat_rest_seconds": REST_AFTER_SECONDS}
         self.timings_applied_version = None
@@ -653,6 +658,45 @@ class Runner:
         self.server_fail_since: float | None = None   # when the current streak of failures began; None while reachable
         self.server_state: str | None = None       # "reachable", "unreachable" or "not_authorised"; None: no answer yet
 
+    def motion_busy(self) -> str | None:
+        """The single reader of the external motion hold, shared by leases and wake calls."""
+        with self._motion_lock:
+            return self._motion_holder
+
+    def hold_motion(self, name: str) -> bool:
+        """Reserve motion from the settings thread before it starts any worker.
+
+        Refused while a visit, a family call or a wake call already moves the robot. A task leased meanwhile is
+        not refused: its session waits in run_slot / run_call (_session_motion) until the hold is released.
+        This is a local motor exclusion rule; the server still owns task eligibility.
+        """
+        with self._motion_lock:
+            if (self.motion_busy() is not None or self._motion_users or self.slot is not None
+                    or self._wake_busy() is not None or self.prewake.current is not None
+                    or (self.prewake.expiry is not None and not self.prewake.expiry.done())):
+                return False
+            self._motion_holder = name
+            return True
+
+    def release_motion(self) -> None:
+        with self._motion_lock:
+            self._motion_holder = None
+
+    @asynccontextmanager
+    async def _session_motion(self):
+        """One admission gate for polling and both session types; nested runner calls share it."""
+        while True:
+            with self._motion_lock:
+                if self.motion_busy() is None:
+                    self._motion_users += 1
+                    break
+            await asyncio.sleep(TICK_SECONDS)
+        try:
+            yield
+        finally:
+            with self._motion_lock:
+                self._motion_users -= 1
+
     def request_shutdown(self) -> None:
         """Process exit: leave the task leased so it is resumed (tasks/current) or re-queued on lease expiry."""
         self.stopping.set()
@@ -665,6 +709,8 @@ class Runner:
         """Why the robot is not idle for the wake call now, or None: the bridge stopping, a task (a slot, its live
         chat included) or a family call running, or the listener suspended (the microphone is someone else's).
         A slot's terminal rest is the sole exception: its final status succeeded and only sleep remains."""
+        if self.motion_busy() is not None:
+            return "external motion is running"
         if self.stopping.is_set():
             return "the bridge is stopping"
         if self.handoff_at is not None or self.handoff_sleep is not None:
@@ -681,13 +727,14 @@ class Runner:
     def _prewake(self) -> None:
         """Only a final woke answer lends one shared motion. During terminal rest it waits for the slot's
         sleep; a late answer during unfinished work still cannot move the robot."""
-        if self._wake_busy() is None:
-            self.prewake.start(after=self.slot.sleep_move if self.slot is not None else None)
-        else:
-            # No pre-wake means no expiry task owns this buffer. A late answer during a visit cannot retain it.
-            discard = getattr(self.voice, "take_wake_audio", None)
-            if callable(discard):
-                discard()
+        with self._motion_lock:
+            if self._wake_busy() is None:
+                self.prewake.start(after=self.slot.sleep_move if self.slot is not None else None)
+            else:
+                # No pre-wake means no expiry task owns this buffer. A late answer during a visit cannot retain it.
+                discard = getattr(self.voice, "take_wake_audio", None)
+                if callable(discard):
+                    discard()
 
     def _sync_wake(self) -> None:
         """Arm or disarm the wake call's ear for the state now (WakeCall.sync); never raises."""
@@ -767,7 +814,10 @@ class Runner:
 
     async def _task_loop(self) -> None:
         # Restart recovery: a task this device already holds comes first. The same applies after
-        # failing closed on app loss: the lease is still ours, so tasks/next would never return it.
+        # failing closed on app loss: the lease is still ours, so tasks/next would never return it. And after a
+        # failed poll (7 Dec 2026): the server may have leased a task whose answer was lost (Wi-Fi moving to
+        # another access point mid-reply left a wake call's task leased and 小慈 asleep, every new call busy).
+        # tasks/current hands it back, as after a restart; the server keeps a wake call's words for 60 s.
         check_current = True
         while not self.stopping.is_set():
             request = "GET /api/device/tasks/current" if check_current else "GET /api/device/tasks/next"
@@ -785,6 +835,7 @@ class Runner:
             except BridgeError as exc:
                 self._server_failed(exc, request)
                 log.warning("task poll failed: %s", exc)
+                check_current = True   # its answer may have carried a lease: tasks/current hands it back
                 await self._pause(5)
                 continue
             self._server_ok()
@@ -838,6 +889,10 @@ class Runner:
                 "last_error": self.server_error}
 
     async def run_slot(self, task: dict) -> SlotSession:
+        async with self._session_motion():
+            return await self._run_slot(task)
+
+    async def _run_slot(self, task: dict) -> SlotSession:
         log.info("task %s (%s): %d dose(s)", task.get("task_id"), task.get("reason"), len(task.get("doses", [])))
         if not (task.get("wake") is True and task.get("reason") == "checkin"):
             discard = getattr(self.voice, "take_wake_audio", None)
@@ -889,6 +944,10 @@ class Runner:
         return slot
 
     async def run_call(self, task: dict) -> "family_call.CallSession":
+        async with self._session_motion():
+            return await self._run_call(task)
+
+    async def _run_call(self, task: dict) -> "family_call.CallSession":
         """A family call (bridge/call.py) in place of a dose session: it holds the robot until the call ends. The
         heartbeat's stop_all and microphone reach it as they reach a slot (self.slot). From 0.18.6 the speech listener
         is suspended for the call, as for a live chat: the call's microphone loop is the one reader (two would each get
@@ -980,9 +1039,10 @@ class Runner:
         if self.slot and "microphone" in response:
             # Withdrawn microphone consent takes effect within one heartbeat, not only at the next task.
             self.slot.task["microphone"] = bool(response["microphone"])
-        if response.get("task_due") and self.slot:
+        if "task_due" in response and self.slot:
             # Medicine first (spec 2026-10-12 companion 4.5): a companion session ends for a medicine task now due.
-            self.slot.medicine_due(handoff=bool(response.get("task_due_handoff")))
+            self.slot.medicine_due(handoff=bool(response.get("task_due_handoff")),
+                                   due=bool(response["task_due"]))
         if self.wake is not None:
             # The wake call (0.18.6): wake_call from every answer, idle or not (missing, false or stop_all: no
             # listening), applied within this beat

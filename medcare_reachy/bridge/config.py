@@ -10,6 +10,9 @@ _REPO_MODELS = PACKAGE_DIR / "models"   # the ONNX vision models (see vision.MOD
 LANGUAGES = ("zh-TW", "en")
 BACKENDS = ("reachy", "video")
 
+# Local warnings and the offline benchmark need the server's recording threshold.
+SERVER_FPS_MIN = 12.0          # the server records only at >= 12 fps (app/services/monitor_service.py FPS_MIN)
+
 
 @dataclass(frozen=True)
 class Settings:

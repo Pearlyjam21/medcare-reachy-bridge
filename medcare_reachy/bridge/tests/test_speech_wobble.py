@@ -25,6 +25,7 @@ class WobbleMini(Mini):
         self.log.append(("wobble_off", {}))
 
 
+@pytest.mark.usefixtures("motor_fault_check_on")
 def test_sdk_offsets_compose_with_gotos_and_stop_once_on_a_latched_fault(caplog):
     mini = WobbleMini()
     robot = ReachyRobot.attach(mini)   # no gesture placement: the SDK composes offsets with the target pose
@@ -124,7 +125,7 @@ class SpeakingChat(FakeLiveChat):
 
 
 @pytest.mark.parametrize("ending", ["goodbye", "risk", "medicine", "patient_left", "stop", "error", "fallback"])
-def test_live_endings_and_fallback_stop_once_before_following_moves(ending, monkeypatch):
+def test_live_endings_and_fallback_stop_once_before_following_moves(ending, monkeypatch, one_live_chat_only):
     monkeypatch.setattr(session_module, "speech_models_dir", lambda voice: "models")
     outcome = (RuntimeError("live failed") if ending == "error" else
                LiveOutcome("fallback" if ending == "fallback" else "ended", ending, "c9"))

@@ -209,7 +209,7 @@ class FakeRobot:
             raise self.gaze_error
         return None if self.gaze_refused else getattr(self, "measured_gaze", (0.0, 0.0))
 
-    def look_around(self, step, short=False):
+    def look_around(self, step, search_seconds=None):
         self.calls.append(f"look_around:{step}")
 
     def gaze_angles(self, u, v):
@@ -341,6 +341,7 @@ class FakeVoice:
         self.heard = None
         self.refusals = []
         self.utterances = []
+        self.watch_words = None
         self.spoken = []
         self.pause = None       # when the VAD released what the patient said (heard_pause; done mode: the latest)
         self.speaking = False   # chat: hears_speech()
@@ -439,6 +440,10 @@ class FakeVoice:
         if not self.utterances:
             self.pause = None
         return heard
+
+    def take_watch_words(self):
+        words, self.watch_words = self.watch_words, None
+        return words
 
     def take_utterance(self):
         heard = self.take_utterance_with_metrics()
@@ -650,9 +655,11 @@ class FakeApp:
         self.sessions.append(session)
         return dict(session)
 
-    async def conversation_start(self, task_id, language, companion=False):
+    async def conversation_start(self, task_id, language, companion=False, watch=False):
         self.calls.append(("conversation_start", task_id, language))
         self.companion_starts.append(companion)
+        if watch:
+            self.calls.append(("watch_start", task_id, language))
         self._maybe_fail("conversation_start")
         self.turn_ids = 1
         return {"conversation_id": "c1", "reply": "今天感覺怎麼樣？", "speech_text": "今天感觉怎么样？", "end": False,

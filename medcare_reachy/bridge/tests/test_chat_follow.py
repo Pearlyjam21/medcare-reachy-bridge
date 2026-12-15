@@ -15,7 +15,7 @@ import pytest
 from medcare_reachy.bridge import gestures, media, moves
 from medcare_reachy.bridge import session as session_module
 from medcare_reachy.bridge.follow import (
-    CHAT_DEADBAND_DEG, CHAT_LOST_HOLD_SECONDS, CHAT_SETTLE_SECONDS, ChatFollower)
+    CHAT_DEADBAND_DEG, CHAT_GAZE_LIMITS, CHAT_LOST_HOLD_SECONDS, CHAT_SETTLE_SECONDS, ChatFollower)
 from medcare_reachy.bridge.gestures import (
     AFFECT_FADE_SECONDS, CONCERN_ROLL, GAZE_LIMITS, GAZE_MAX_ACCEL_DEG, GAZE_MAX_SPEED_DEG, LIMITS, MOVE_LIMITS,
     NO_GAZE, Gestures, Pose, gaze_step, with_gaze)
@@ -254,7 +254,22 @@ def test_motors_not_known_to_be_on_end_following(motors, caplog):
     assert "the robot's motors are not known to be on" in caplog.text and script.stream.gaze_off
 
 
-def test_a_sagging_head_ends_following_after_two_checks_and_a_steady_offset_does_not(caplog):
+def test_the_sag_check_is_off_and_a_head_off_its_target_never_ends_following(caplog):
+    """7 Dec 2026, the user removed the sag check: with check-in gestures on it tripped on 小慈's own moves in every chat
+    (9.1-13.4° from the target) and then refused every motion, the sleep move included. A head measured far from its
+    target goes on being followed and is never reported; a motor fault still ends following (the tests above)."""
+    assert gestures.GAZE_SAG_CHECK is False
+    sags = []
+    script = Clocked([(4.0, lambda stream: stream.clear_gaze())], measure=lambda: (0.0, 0.0), on_sag=sags.append)
+    script.stream.set_gaze(20.0, 0.0)
+    assert wait_for(lambda: not script.stream.moving, timeout=5.0)
+    assert script.stream.gaze_off is None and script.sent[-1][1] == Pose() and sags == []
+    assert "limp, blocked or held" not in caplog.text
+
+
+# The sag check itself, as it was until 7 Dec 2026 (GAZE_SAG_CHECK True brings it back)
+def test_a_sagging_head_ends_following_after_two_checks_and_a_steady_offset_does_not(caplog, monkeypatch):
+    monkeypatch.setattr(gestures, "GAZE_SAG_CHECK", True)
     script = Clocked(measure=lambda: (0.0, 0.0))                                        # the head stays at the front
     script.stream.set_gaze(20.0, 0.0)
     assert wait_for(lambda: not script.stream.moving, timeout=5.0)
@@ -274,7 +289,8 @@ def test_a_sagging_head_ends_following_after_two_checks_and_a_steady_offset_does
     assert script.stream.gaze_off is None and script.sent[-1][1] == Pose()               # it went on, then home
 
 
-def test_only_sagged_checks_in_a_row_end_following_and_only_a_sag_is_reported_as_a_fault(caplog):
+def test_only_sagged_checks_in_a_row_end_following_and_only_a_sag_is_reported_as_a_fault(caplog, monkeypatch):
+    monkeypatch.setattr(gestures, "GAZE_SAG_CHECK", True)
     holder, sags = {}, []
     offs = iter([9.0, 0.0] * 4 + [0.0] * 100)                                           # over the limit, every other check
 
@@ -304,10 +320,14 @@ def test_the_users_numbers_for_the_following():
     from medcare_reachy.bridge import follow
     assert gestures.GAZE_MAX_SPEED_DEG == 15.0 and gestures.GAZE_MAX_ACCEL_DEG == 45.0
     assert gestures.GAZE_LIMITS == {"yaw": (-25.0, 25.0), "pitch": (-10.0, 12.0)}
+    # 0.18.38 (5 Dec 2026): the chat's own gaze looks up at most 5°, as the medicine visit's: at 10° up the head sagged
+    # in two chats and the latch refused the sleep move, so the robot stayed standing after them
+    assert follow.CHAT_GAZE_LIMITS == {"yaw": (-25.0, 25.0), "pitch": (-5.0, 12.0)} == follow.MEDICINE_GAZE_LIMITS
     assert follow.CHAT_DEADBAND_DEG == 4.0 and follow.CHAT_CONFIRM_BOXES == 2
     assert follow.CHAT_SETTLE_SECONDS == 0.8 and follow.CHAT_LOST_HOLD_SECONDS == 5.0
     assert 0.1 <= session_module.CHAT_FOLLOW_POLL_SECONDS <= 0.2
     assert gestures.GAZE_SAG_DEG == 8.0 and gestures.GAZE_SAG_CHECKS == 2
+    assert gestures.GAZE_SAG_CHECK is False                                             # the user's choice, 7 Dec 2026
 
 
 def test_a_gaze_that_is_not_a_number_is_refused(caplog):
@@ -434,6 +454,7 @@ def test_the_gaze_is_refused_asleep_before_hold_head_and_while_a_move_has_the_he
 
 
 @pytest.mark.parametrize("trouble", ["disabled", "gravity_compensation", "unknown", "fault", "backend", "count"])
+@pytest.mark.usefixtures("motor_fault_check_on")
 def test_a_fault_or_motors_not_on_refuse_the_gaze_until_the_next_wake(trouble, caplog):
     caplog.set_level(logging.INFO)
     mini = GazeMini()
@@ -460,6 +481,7 @@ def test_a_fault_or_motors_not_on_refuse_the_gaze_until_the_next_wake(trouble, c
     robot._gestures.halt()
 
 
+@pytest.mark.usefixtures("motor_fault_check_on")
 def test_the_daemons_error_count_is_a_fault_only_when_it_rises_since_the_wake():
     mini = GazeMini()
     mini.loop_errors = 2                                                                # a period before the wake
@@ -489,7 +511,8 @@ def test_motors_turned_off_mid_follow_end_the_stream_without_a_goto(quick_checks
     assert robot.set_gaze(10.0, 0.0) is False
 
 
-def test_a_head_that_does_not_follow_its_targets_ends_following(quick_checks, caplog):
+def test_a_head_that_does_not_follow_its_targets_ends_following(quick_checks, caplog, monkeypatch):
+    monkeypatch.setattr(gestures, "GAZE_SAG_CHECK", True)                               # as until 7 Dec 2026
     mini = GazeMini(follow=False)                                                       # limp, or held at the front
     robot = awake(mini)
     robot.set_gaze(20.0, 0.0)
@@ -548,6 +571,7 @@ def test_the_video_file_robot_logs_the_gaze():
 
 # ── the sibling fixes: nothing moves the head again after a motor error ──
 
+@pytest.mark.usefixtures("motor_fault_check_on")
 def test_every_goto_is_refused_after_a_motor_fault_until_the_next_wake(caplog):
     mini = GazeMini()
     robot = awake(mini)
@@ -581,6 +605,7 @@ def with_library(robot):
     return robot
 
 
+@pytest.mark.usefixtures("motor_fault_check_on")
 def test_a_recorded_move_that_fails_never_ends_with_hold_head_and_none_starts_after_a_fault(caplog):
     mini = GazeMini()
     robot = with_library(awake(mini))
@@ -616,8 +641,19 @@ def test_an_emote_whose_goto_fails_never_ends_with_hold_head(caplog):
     assert fine.calls[-1] == "hold_head"                                                # as before when it went well
 
 
+def test_a_body_with_choreographies_of_its_own_plays_its_own():
+    class Kebbi(FakeRobot):
+        def emote(self, preset):
+            self.calls.append(f"emote:{preset}")
+
+    robot = Kebbi()
+    run_emote(robot, "applaud_cheer")
+    assert robot.calls == ["emote:applaud_cheer"]
+
+
 # ── review fixes: a fault stops the gesture stream, a sag is a fault, gentle gotos, no sleep move after a fault ──
 
+@pytest.mark.usefixtures("motor_fault_check_on")
 def test_a_fault_noted_while_a_gesture_streams_ends_it_at_once_and_none_starts_until_a_wake(caplog):
     """The fault comes from a daemon status read (the follower's set_gaze, an idle move's guard) while the
     gaze is at the front: the stream had no reason of its own to stop for up to a second (READY_CHECK_SECONDS)."""
@@ -642,6 +678,7 @@ def test_a_fault_noted_while_a_gesture_streams_ends_it_at_once_and_none_starts_u
     robot._gestures.halt()
 
 
+@pytest.mark.usefixtures("motor_fault_check_on")
 def test_a_fault_the_daemon_reports_stops_a_gesture_before_its_first_target():
     mini = GazeMini()
     robot = awake(mini)
@@ -653,7 +690,21 @@ def test_a_fault_the_daemon_reports_stops_a_gesture_before_its_first_target():
     assert len(mini.log) == count and robot._motion_fault == "the daemon reports a backend error"
 
 
-def test_a_sagged_head_is_a_motor_fault_for_every_motion_until_the_next_wake(quick_checks, caplog):
+def test_with_the_sag_check_off_a_head_that_lags_is_no_fault_and_the_sleep_move_runs(quick_checks):
+    """7 Dec 2026: after a chat whose head lagged its target, 小慈 lies down again at goodbye."""
+    mini = GazeMini(follow=False)                                                       # the head stays at the front
+    robot = with_library(awake(mini))
+    robot.set_gaze(20.0, 0.0)
+    time.sleep(0.3)                                                                     # well over 2 checks of 0.02 s
+    assert robot._motion_fault is None and robot._gestures.gaze_off is None
+    robot.release_gaze()
+    robot.sleep()
+    assert mini.names()[-1] == "goto_sleep"
+
+
+@pytest.mark.usefixtures("motor_fault_check_on")
+def test_a_sagged_head_is_a_motor_fault_for_every_motion_until_the_next_wake(quick_checks, caplog, monkeypatch):
+    monkeypatch.setattr(gestures, "GAZE_SAG_CHECK", True)
     mini = GazeMini(follow=False)                                                       # limp, or held at the front
     robot = with_library(awake(mini))
     robot.set_gaze(20.0, 0.0)
@@ -722,6 +773,7 @@ def test_a_goto_from_the_turned_gaze_is_slowed_and_one_from_the_front_keeps_its_
     assert no_pose._gentle(head_pose(), 0.5) == 0.5
 
 
+@pytest.mark.usefixtures("motor_fault_check_on")
 def test_no_sleep_move_after_a_motor_fault_until_the_next_wake():
     mini = GazeMini()
     robot = awake(mini)
@@ -734,6 +786,44 @@ def test_no_sleep_move_after_a_motor_fault_until_the_next_wake():
     assert mini.names()[-1] == "goto_sleep"
 
 
+def test_the_motor_fault_check_is_off_and_a_motor_error_refuses_no_motion(caplog):
+    """8 Dec 2026, the user turned the motor fault check off (media.MOTOR_FAULT_CHECK; the tests marked
+    motor_fault_check_on keep the check itself): a motor error is logged once per kind until the next wake and refuses
+    nothing, so the sleep move after a goodbye runs and 小慈 never stays standing."""
+    assert media.MOTOR_FAULT_CHECK is False
+    mini = GazeMini()
+    robot = awake(mini)
+    for _ in range(2):
+        robot._note_fault("the robot's goto failed", RuntimeError(MOTOR_ERROR))
+    assert caplog.text.count("the motor fault check is off") == 1
+    robot.sleep()
+    assert mini.names()[-1] == "goto_sleep"
+    robot.wake()
+    robot._note_fault("the robot's goto failed", RuntimeError(MOTOR_ERROR))
+    assert caplog.text.count("the motor fault check is off") == 2                      # logged again after the wake
+
+
+@pytest.mark.parametrize("trouble", ["fault", "backend", "count"])
+def test_without_the_motor_fault_check_a_motor_error_never_stops_following(trouble, monkeypatch):
+    monkeypatch.setattr(gestures, "READY_CHECK_SECONDS", 0.02)
+    mini = GazeMini()
+    robot = awake(mini)
+    assert robot.set_gaze(5.0, 0.0) is True
+    assert wait_for(lambda: len(mini.targets()) >= 5, timeout=3.0)
+    if trouble == "fault":
+        robot._note_fault("the robot's goto failed", RuntimeError(MOTOR_ERROR))
+    elif trouble == "backend":
+        mini.error = MOTOR_ERROR
+    else:
+        mini.loop_errors = 3                                                            # transient comm errors
+    count = len(mini.targets())
+    time.sleep(0.2)                                                                     # several of the stream's checks
+    assert robot._daemon_fault() is False and robot._gestures.gaze_off is None
+    assert robot._gestures.moving and len(mini.targets()) > count                       # following goes on
+    robot._gestures.halt()
+
+
+@pytest.mark.usefixtures("motor_fault_check_on")
 def test_release_gaze_on_a_fault_stops_the_stream_at_once_without_easing_back():
     """At the stream's normal 1 s check: the fault the release finds stops it, not the next check."""
     mini = GazeMini()
@@ -1237,7 +1327,7 @@ def test_chat_following_with_gestures_off_uses_only_its_own_switch_and_releases_
     if enabled:
         assert not any(call.startswith(("hold_head", "goto:")) for call in robot.calls)
         assert robot.calls.count("start_gaze") == 1
-        assert robot.gaze_settings == (15.0, GAZE_LIMITS)
+        assert robot.gaze_settings == (15.0, CHAT_GAZE_LIMITS)
         assert robot.gazes == [("gaze", 18.0, 4.0), ("release_gaze",)]
         assert not follower.active
     else:
@@ -1283,7 +1373,7 @@ def test_chat_measured_takeover_places_the_real_stream_without_a_centring_goto()
         assert np.allclose(mini.targets()[0]["head"], initial)
         assert follower.goal == pytest.approx((6, -2))
         assert robot._gestures._gaze_max_speed == 15.0
-        assert robot._gestures._gaze_limit == GAZE_LIMITS
+        assert robot._gestures._gaze_limit == CHAT_GAZE_LIMITS
         assert wait_for(lambda: not robot.gaze_moving())
         assert follower.update(BOX)
         assert wait_for(lambda: not robot.gaze_moving())
@@ -1427,7 +1517,7 @@ def test_every_live_chat_exit_lets_the_gaze_go_before_the_chat_closes(exit, quic
     assert stops[0] == ("stop", "the live chat ended")
 
 
-def test_after_a_fallback_todays_chat_follows_again(quick_follow):
+def test_after_a_fallback_todays_chat_follows_again(quick_follow, one_live_chat_only):
     robot = FakeRobot()
     spy = SpyFollower(robot)
     chat = FollowedLiveChat(seconds=0.05, outcome=LiveOutcome("fallback", "relay_failed", "c7"))
@@ -1493,6 +1583,16 @@ def test_the_service_builds_the_chat_follower_independently_of_the_gestures_swit
     follower.start()
     follower.stop()
     assert robot.gazes == [("release_gaze",)]
+
+
+def test_the_chat_follower_looks_up_at_most_5_degrees():
+    """0.18.38: a face 15° above the head is followed to 5° up, never the 10° at which the head sagged (5 Dec 2026)."""
+    from medcare_reachy.service import chat_follower as build
+
+    for settings in ({}, {"checkin_gestures": False}):
+        follower = build(FakeRobot(), settings)
+        assert follower.limits == CHAT_GAZE_LIMITS
+        assert gestures.clamp_gaze(3.0, -15.0, limits=follower.limits) == (3.0, -5.0)
 
 
 def test_the_runner_hands_the_chat_follower_to_every_slot(monkeypatch):

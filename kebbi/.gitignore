@@ -1,0 +1,8 @@
+venv/
+home/
+build/
+tmp/
+pipcache/
+npmcache/
+__pycache__/
+*.apk

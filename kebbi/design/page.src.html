@@ -1,0 +1,125 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<title>Kebbi emotions</title>
+<meta name="claude:search" content="An animated preview of a small white companion robot's emotions. Press an emotion, or touch the drawn robot's head, cheeks, chest or hands, and it plays at the robot's real speed. Coral stage, white robot with an anime-style face of blue and lavender eyes on a black screen, shown large beside it. Also known as an emotion sheet, expression sheet or gesture storyboard.">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Baloo+2:wght@600;700&family=Nunito:wght@400;600;700&family=Noto+Sans+TC:wght@500;700&display=swap">
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#fff,#1c1113);--ink:light-dark(#2b1512,#ffeae4);--soft:light-dark(#6f4a43,#d9b3a9);--line:light-dark(#f3d5cc,#4a2b2a);--stage:light-dark(#ff7a5f,#c94f3a);--deep:light-dark(#c43d25,#ff9d86);--sun:#ffd34d;--pick:light-dark(#fff1ec,#33201f)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.55 Nunito,"Noto Sans TC",system-ui,sans-serif;overflow-x:clip}
+h1,h2,h3{font-family:"Baloo 2","Noto Sans TC",system-ui,sans-serif;line-height:1.1;margin:0}
+h1{font-size:clamp(32px,5vw,48px)}h2{font-size:clamp(26px,3.4vw,34px)}h3{font-size:18px}
+p{margin:0;max-width:66ch}
+.band{padding:clamp(28px,4vw,56px) max(5vw,16px)}.in{max-width:1180px;margin:auto}
+#top{background:var(--stage);color:#2b1512;padding-block:24px 0}
+#top .in{display:grid;grid-template-columns:minmax(0,1.25fr) minmax(0,1fr);gap:8px 40px;align-items:end}
+#top header{grid-column:1/-1;display:grid;gap:6px;padding-bottom:4px}
+#top header p{font-weight:600}
+#stage{position:relative;width:min(100%,72vh);aspect-ratio:500/440;margin-inline:auto}
+#stage svg{position:absolute;inset:0;width:100%;height:100%;display:block;touch-action:manipulation}#arms{pointer-events:none}#arms g{pointer-events:auto}
+#mini{position:absolute;width:42.4%;border-radius:7%/12%;pointer-events:none}
+canvas.f,.pair img{display:block;width:100%;aspect-ratio:1524/849;background:#000;border-radius:9%/16%}
+#stage [data-touch]{cursor:pointer;outline:none}#stage [data-touch]:focus-visible .ring,#stage [data-touch]:hover .ring{opacity:.9}
+.ring{opacity:.28;transition:opacity .15s}
+#now{align-self:center;display:grid;gap:8px;padding-bottom:28px}#big{margin-bottom:8px}
+#now b{font:700 clamp(30px,4vw,42px)/1.05 "Baloo 2","Noto Sans TC",sans-serif}
+#now span{font-weight:700;font-size:22px}
+#now p{font-size:17px}
+.facts{display:flex;flex-wrap:wrap;gap:4px 20px;font-weight:700}
+button{font:700 16px/1.2 Nunito,"Noto Sans TC",sans-serif;color:inherit;cursor:pointer;min-height:44px;border-radius:14px;border:0;padding:10px 16px}
+button:focus-visible{outline:3px solid var(--ink);outline-offset:2px}
+#play{background:#2b1512;color:#fff;justify-self:start;padding-inline:20px}
+#groups{display:grid;gap:26px}
+#groups h3{margin-bottom:8px}
+.set{display:grid;grid-template-columns:repeat(auto-fill,minmax(172px,1fr));gap:8px}
+.set button{background:var(--pick);text-align:start;display:grid;gap:2px;align-content:start;padding:12px 14px}
+.set button small{font-weight:600;color:var(--soft);font-size:14px}
+.set button[aria-pressed=true]{background:var(--sun);color:#2b1512}.set button[aria-pressed=true] small{color:#5d4300}
+#still{background:var(--pick)}
+#seven{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,330px),1fr));gap:26px 28px;margin-top:22px}
+#seven article{display:grid;gap:6px;align-content:start}.pair{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}.pair figure{margin:0}.pair figcaption{font-size:14px;color:var(--soft);font-weight:600;margin-top:4px}
+#seven h3{font-size:20px}
+.two{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,300px),1fr));gap:24px 48px;margin-top:18px}
+.two div{display:grid;gap:4px;align-content:start}
+#speed{display:grid;gap:7px;margin-top:18px}
+#speed div{display:grid;grid-template-columns:minmax(0,11.5em) minmax(0,1fr) 5.2em;gap:12px;align-items:center;font-weight:600}
+#speed i{display:block;height:16px;border-radius:8px;background:var(--stage)}#speed i.old{background:var(--soft)}
+#speed em{font-style:normal;text-align:end;color:var(--soft);font-size:14px}
+ol{margin:16px 0 0;padding-left:1.4em;display:grid;gap:12px;max-width:72ch}li::marker{font-weight:700;color:var(--deep)}
+@media(max-width:640px){#top .in{grid-template-columns:minmax(0,1fr)}#now{padding-bottom:22px}#stage{width:min(100%,56vh)}.set{grid-template-columns:repeat(2,minmax(0,1fr))}#speed div{grid-template-columns:minmax(0,8.5em) minmax(0,1fr) 4.4em}}
+</style></head><body>
+<section id="top" class="band"><div class="in">
+<header><h1>小慈's emotions on Kebbi</h1><p>Press a feeling below, or touch her head, cheek, tummy or hands. She moves here at the speed she will really move.</p></header>
+<div id="stage" role="group" aria-label="Drawing of Kebbi. Touch the head, cheeks, chest or hands."><svg id="robot" viewBox="70 70 500 440"></svg><canvas id="mini" width="424" height="236"></canvas><svg id="arms" viewBox="70 70 500 440"></svg></div>
+<div id="now"><canvas id="big" class="f" width="1024" height="570" role="img" aria-label="Her face, close up"></canvas><b id="nm"></b><span id="zh"></span><p id="does"></p><p id="when"></p><div class="facts"><span id="sec" style="font-size:16px"></span><span id="spd" style="font-size:16px"></span></div><button id="play">Play a whole medicine visit</button></div>
+</div></section>
+<section class="band"><div class="in" id="groups"></div></section>
+<section class="band" style="padding-top:0"><div class="in"><h2>Your seven faces, brought to life</h2><p style="margin-top:8px">You do not need to split anything up. I traced your picture into separate parts, so she can blink, look at you, talk, and slide from one mood into the next. It also stays sharp on Kebbi's large screen.</p><div id="seven"></div></div></section>
+<section id="still" class="band"><div class="in"><h2>What she never does</h2><div class="two">
+<div><h3>No big moves while you swallow</h3><p>From the moment the medicine is in your hand until it is eaten, her hands stay low and her head only follows your face. Raised hands would get in front of her camera, and the dose could be missed.</p></div>
+<div><h3>No cheer before it is true</h3><p>The big celebration waits until MedCare counts the dose as eaten, or family confirms it. Cheering too early would praise a dose nobody took.</p></div>
+<div><h3>No pulling on your hand</h3><p>If you hold her hand, that arm does not move. A touch during the medicine changes only her face.</p></div>
+<div><h3>No wheels</h3><p>As you asked. Nothing here can make her drive or turn around.</p></div>
+</div></div></section>
+<section class="band"><div class="in"><h2>Fast where it counts</h2><p style="margin-top:8px">The fastest arm movement in each feeling, in degrees a second. The limit in this design is 180. Sad and watching are slow on purpose.</p><div id="speed"></div></div></section>
+<section id="ask" class="band" style="background:var(--pick)"><div class="in"><h2>Four things to decide</h2><ol>
+<li><b>Which ones should change?</b> Name the feeling or the face and say how: bigger, faster, calmer, another gesture.</li>
+<li><b>Are you happy with where angry and disgusted are used?</b> She is never angry or disgusted at you. Angry is only a game when you ask for it, and disgusted is her tasting bitter medicine with you.</li>
+<li><b>Should a pat on the head also wake her up to talk?</b> I suggest yes. It helps on days she does not hear her name. She would start listening only after the pat.</li>
+<li><b>Should her lights flash in colours when the medicine is eaten?</b> Kebbi has lights in the face, chest and hands. I suggest yes, for that one moment only.</li>
+</ol><p style="margin-top:18px;color:var(--soft)">This is a drawing. The angles stay inside the range your team measured on Kebbi on 8 November, but these movements have not been played on the real robot yet. The first time will be one by one, with you next to her.</p></div></section>
+<script type="application/json" id="data">__DATA__</script>
+<script type="application/json" id="faces">__FACES__</script>
+<script type="application/json" id="mine">__MINE__</script>
+<script>{
+__FACEJS__
+const M=JSON.parse(document.getElementById('data').textContent),by=Object.fromEntries(M.map(m=>[m.id,m])),$=id=>document.getElementById(id);
+const calm=matchMedia('(prefers-reduced-motion: reduce)').matches,rad=d=>d*Math.PI/180,mix=(a,b,k)=>a+(b-a)*k;
+const REST=[[0,0,0],[0,0,0],[0,0]];
+function pose(m,t){const K=m.keys;if(t>=K[K.length-1][0])return K[K.length-1].slice(1);let i=0;while(t>=K[i+1][0])i++;const a=K[i],b=K[i+1],u=(t-a[0])/(b[0]-a[0]),k=u*u*(3-2*u);return[1,2,3].map(j=>a[j].map((v,n)=>mix(v,b[j][n],k)))}
+// 3D: x to the viewer's right, y up, z towards the viewer; seen a little from above and from the side
+const A=rad(13),B=rad(9);
+const flat=(x,y,z)=>{const X=x*Math.cos(B)+z*Math.sin(B),Z=-x*Math.sin(B)+z*Math.cos(B);return[320+X,330-(y*Math.cos(A)-Z*Math.sin(A)),Z]};
+function arm(side,[lift,elbow,out],name){const o=rad(out),t=rad(-lift),f=rad(-lift-elbow),U=76,F=66,s=[side*88,-8,0],dir=a=>[side*Math.sin(o)+side*.12,-Math.cos(a)*Math.cos(o),Math.sin(a)*Math.cos(o)];
+const u=dir(t),e=s.map((v,i)=>v+u[i]*U),w=dir(f),h=e.map((v,i)=>v+w[i]*F),P=[s,e,h].map(p=>flat(...p)),q=P.map(p=>p[0].toFixed(1)+','+p[1].toFixed(1)),W=1+P[2][2]/520;
+return `<g data-touch="${name}" tabindex="0" role="button" aria-label="Her ${side>0?'left':'right'} hand"><polyline points="${q.join(' ')}" fill="none" stroke="#d8cfcb" stroke-width="40" stroke-linecap="round" stroke-linejoin="round"/><polyline points="${q.join(' ')}" fill="none" stroke="#fff" stroke-width="33" stroke-linecap="round" stroke-linejoin="round"/><circle cx="${P[2][0]}" cy="${P[2][1]}" r="${21*W}" fill="#fff" stroke="#d8cfcb" stroke-width="3"/><circle class="ring" cx="${P[2][0]}" cy="${P[2][1]}" r="${12*W}" fill="#ffd34d"/></g>`}
+function draw(m,p,T){const [L,R,[yaw,pitch]]=p,x=yaw*1.5,y=pitch*2.1,lamp=m.lights?['#ffd34d','#ff9eb0','#7fd8ff','#b7f07a'][Math.floor(T*7)%4]:'#7fd8ff';
+$('robot').innerHTML=`<ellipse cx="320" cy="498" rx="150" ry="16" fill="#2b1512" opacity=".18"/>
+<rect x="286" y="264" width="68" height="56" rx="22" fill="#d8cfcb"/>
+<g data-touch="chest" tabindex="0" role="button" aria-label="Her chest"><path d="M238,330Q236,300 320,300T402,330L418,440Q420,496 320,496T222,440Z" fill="#fff"/><path d="M372,304Q404,312 402,330L418,440Q420,490 350,495Q392,470 384,400Z" fill="#e9e0dc"/><circle cx="320" cy="378" r="17" fill="${lamp}"/><circle class="ring" cx="320" cy="378" r="27" fill="none" stroke="#ffd34d" stroke-width="6"/></g>
+<g transform="translate(${x*.35} ${y*.5})"><g data-touch="head" tabindex="0" role="button" aria-label="Her head"><rect x="200" y="92" width="240" height="196" rx="84" fill="#fff"/><path d="M384,96Q440,108 440,176V206Q440,280 372,288Q416,250 412,180Q410,126 384,96Z" fill="#e9e0dc"/><ellipse class="ring" cx="320" cy="106" rx="44" ry="9" fill="#ffd34d"/></g>
+<g data-touch="face" tabindex="0" role="button" aria-label="Her cheeks" transform="translate(${x} ${y})"><rect x="214" y="132" width="212" height="124" rx="17" fill="#000"/></g></g>`;
+$('arms').innerHTML=arm(1,L,'hand-left')+arm(-1,R,'hand-right');const n=$('mini').style;n.left=(144+x*1.35)/5+'%';n.top=(64+y*1.5)/4.4+'%';shown(m,T)}
+const her=new Face('neutral'),big=$('big').getContext('2d'),mini=$('mini').getContext('2d');let last=0;
+function shown(m,T){const dt=Math.min(.1,Math.max(0,T-last));last=T;if(her.name!==m.face)her.look(m.face,calm);const g=m.id==='watch'?[.12*Math.sin(T*.9),.1]:m.id==='listen'?[-.3,-.1]:[.25*Math.sin(T*.5)*Math.sin(T*.23),0];her.gaze=lerp(her.gaze,g,1-Math.exp(-dt*6));
+her.step(calm?9:dt,calm?1:T,m.face==='talking'?Math.max(0,Math.sin(T*11)*Math.sin(T*3.7+1)):null);her.draw(big,1024,570,T);
+if(m.confetti){big.setTransform(1,0,0,1,0,0);for(let i=0;i<46;i++){big.save();big.translate((i*211)%1024+26*Math.sin(T*4+i),(T*(300+i%4*90)+i*97)%640-35);big.rotate(T*4+i);big.fillStyle=['#fbd85b','#fb938b','#8cd4fc','#a99fdb','#bef8ce'][i%5];big.fillRect(-9,-14,18,28);big.restore()}}
+mini.drawImage($('big'),0,0,424,236)}
+let cur,start=0,queue=[];
+const said={visit:'During a medicine visit',chat:'In a chat',touch:'When you touch her'};
+function play(id,keep){if(!keep)queue=[];cur=by[id];start=performance.now();$('nm').textContent=cur.name;$('zh').textContent=cur.zh;$('does').textContent=cur.does;$('when').textContent='When: '+cur.when.charAt(0).toLowerCase()+cur.when.slice(1)+'.';$('sec').textContent=cur.loop?'Goes on until it ends':cur.seconds+' seconds';$('spd').textContent='Arms up to '+cur.speed+'° a second';
+for(const b of document.querySelectorAll('.set button'))b.setAttribute('aria-pressed',b.dataset.id===id)}
+$('groups').innerHTML=Object.entries(said).map(([g,t])=>`<div><h3>${t}</h3><div class="set">${M.filter(m=>m.group===g).map(m=>`<button data-id="${m.id}" aria-pressed="false">${m.name}<small>${m.zh}</small></button>`).join('')}</div></div>`).join('');
+$('groups').addEventListener('click',e=>{const b=e.target.closest('button');if(b)play(b.dataset.id)});
+let pats=0;
+function touch(where){if(where==='head')play(pats++%2?'melt':'pat');else play({face:'cheek',chest:'tummy'}[where]||'hand')}
+$('stage').addEventListener('pointerdown',e=>{const g=e.target.closest('[data-touch]');if(g)touch(g.dataset.touch)});
+$('stage').addEventListener('keydown',e=>{const g=e.target.closest('[data-touch]');if(g&&(e.key==='Enter'||e.key===' ')){e.preventDefault();touch(g.dataset.touch)}});
+$('play').addEventListener('click',()=>{queue=['invite','watch','hold','yay','hug','bye'];play('call',true)});
+const bars=[...M].sort((a,b)=>b.speed-a.speed);
+$('speed').innerHTML=`<div><span>Her neck moves today</span><i class="old" style="width:${30/1.8}%"></i><em>30°/s</em></div>`+bars.map(m=>`<div><span>${m.name}</span><i style="width:${m.speed/1.8}%"></i><em>${m.speed}°/s</em></div>`).join('');
+const idle={face:'neutral'},mine=JSON.parse($('mine').textContent);
+const used={happy:'The medicine is eaten, laughing, a tummy tickle',sad:'You tell her something sad',angry:'Only as a game, when you ask her to',afraid:'You reach for a dose too soon, or one too many',surprised:'Your hand reaches your mouth, or you surprise her',disgusted:'The medicine tastes bitter',neutral:'Watching and listening'};
+$('seven').innerHTML=Object.keys(used).map(k=>`<article><h3>${k[0].toUpperCase()+k.slice(1)}</h3><div class="pair"><figure><img src="${mine[k]}" alt="${k}, from your picture"><figcaption>Your picture</figcaption></figure><figure><canvas class="f" data-face="${k}" width="520" height="290"></canvas><figcaption>Hers, moving</figcaption></figure></div><p>${used[k]}.</p></article>`).join('');
+const seven=[...document.querySelectorAll('[data-face]')].map((c,i)=>({g:c.getContext('2d'),f:new Face(c.dataset.face),c,i,on:true}));
+const seen=new IntersectionObserver(es=>{for(const e of es)seven.find(s=>s.c===e.target).on=e.isIntersecting});seven.forEach(s=>seen.observe(s.c));let beat=0,then=0;
+function live(T){if(beat++%2)return;const dt=Math.min(.1,T-then);then=T;for(const s of seven)if(s.on){const t=T+s.i*1.31;s.f.gaze=[.3*Math.sin(t*.6)*Math.sin(t*.27),.1*Math.sin(t*.4)];s.f.step(dt,calm?1:t,null);s.f.draw(s.g,520,290,calm?1:t)}}
+function frame(now){const T=now/1000;let t=(now-start)/1000;const len=cur.seconds;
+if(calm){draw(cur,pose(cur,len*.45),1);live(1);return requestAnimationFrame(()=>setTimeout(()=>frame(performance.now()),400))}
+if(queue.length&&t>(cur.loop?len*.9:len)+.15){play(queue.shift(),true);t=0}
+if(cur.loop)draw(cur,pose(cur,t%len),T);else if(t<=len)draw(cur,pose(cur,t),T);else{draw(idle,REST,T);if(t>len+1.1&&!queue.length){start=now}}
+live(T);requestAnimationFrame(frame)}
+play('yay');requestAnimationFrame(frame);
+}</script></body></html>

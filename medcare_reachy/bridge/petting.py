@@ -17,6 +17,10 @@ log = logging.getLogger(__name__)
 RATE, WINDOW, HOP = 16000, 1024, 512
 DURATION, COOLDOWN = 1.5, 3.0
 PET_SPEECH_GUARD_SECONDS = 1.0
+ECHO_HISTORY_SECONDS = 2
+ECHO_SEARCH_STEP = 4
+ECHO_MATCH_POWER_MIN = 0.12
+ECHO_TAPS = 5
 AMPLITUDE = math.radians(10.0)
 
 
@@ -69,28 +73,30 @@ class RubbingDetector:
 
 
 class SpeakerEchoFilter:
-    """Remove correlated speaker audio from the petting detector's microphone copy.
+    """Remove correlated speaker audio from a microphone copy.
 
     A short, local playback history covers the speaker lead and acoustic delay.
-    Neither the conversation microphone nor its speech/echo guards are changed.
+    Shared by petting and negotiated live barge-in, on top of hardware AEC.
+    The correlation threshold is provisional for double talk on the real robot.
     """
     def __init__(self):
         self.reference = np.zeros(0, dtype=np.float32)
 
     def add(self, pcm):
         samples = np.asarray(pcm, dtype=np.float32).reshape(-1) / 32768
-        self.reference = np.concatenate((self.reference, samples))[-2 * RATE:]
+        self.reference = np.concatenate((self.reference, samples))[-ECHO_HISTORY_SECONDS * RATE:]
 
     def clean(self, samples):
+        reference = self.reference  # immutable snapshot while playback appends on the event loop
         samples = np.asarray(samples, dtype=np.float32).reshape(-1)
         size = len(samples)
-        if size < 16 or len(self.reference) < size or float(samples @ samples) < 1e-10:
+        if size < 16 or len(reference) < size or float(samples @ samples) < 1e-10:
             return samples
         # Average before downsampling: the lag search is cheap enough for the Pi,
         # and an acoustic delay between sample positions still correlates.
-        step = 4
+        step = ECHO_SEARCH_STEP
         mic = samples[:size // step * step].reshape(-1, step).mean(axis=1)
-        ref = self.reference[:len(self.reference) // step * step].reshape(-1, step).mean(axis=1)
+        ref = reference[:len(reference) // step * step].reshape(-1, step).mean(axis=1)
         if len(ref) < len(mic):
             return samples
         energy = np.concatenate(([0.0], np.cumsum(ref.astype(np.float64) ** 2)))
@@ -101,17 +107,17 @@ class SpeakerEchoFilter:
         # rubbing/noise has low correlation and is left untouched.
         best, score = None, 0.0
         mic_energy = float(samples @ samples)
-        for start in range(max(0, lag - step), min(lag + step, len(self.reference) - size) + 1):
-            candidate = self.reference[start:start + size]
+        for start in range(max(0, lag - step), min(lag + step, len(reference) - size) + 1):
+            candidate = reference[start:start + size]
             level = float(candidate @ candidate)
             match = float(candidate @ samples) ** 2 / max(level * mic_energy, 1e-12)
             if match > score:
                 best, score = candidate, match
-        if best is None or score < 0.12:  # absolute waveform correlation about 0.35
+        if best is None or score < ECHO_MATCH_POWER_MIN:  # absolute waveform correlation about 0.35
             return samples
         # Five taps account for the speaker/microphone's short colouration instead
         # of assuming that an echo is just a quieter, identical waveform.
-        design = np.lib.stride_tricks.sliding_window_view(np.pad(best, (2, 2)), 5)
+        design = np.lib.stride_tricks.sliding_window_view(np.pad(best, (ECHO_TAPS // 2, ECHO_TAPS // 2)), ECHO_TAPS)
         coefficients = np.linalg.lstsq(design, samples, rcond=1e-4)[0]
         return samples - design @ coefficients
 

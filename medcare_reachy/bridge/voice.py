@@ -64,12 +64,14 @@ from typing import NamedTuple
 
 import numpy as np
 
+from medcare_reachy.bridge import audio_format
 from medcare_reachy.bridge.media import resample
 
 log = logging.getLogger(__name__)
 
 STT_DIR = Path.home() / ".medcare_reachy" / "models" / "stt"
-STT_FILES = ("silero_vad.onnx",)
+VAD_MODEL = "silero_vad.onnx"
+STT_FILES = (VAD_MODEL,)
 SAMPLE_RATE = 16000
 WAKE_AUDIO_MAX_SECONDS = 12.0    # newest audio only, even if a confirmed wake never reaches a live chat
 VAD_WINDOW = 512                 # silero VAD's window at 16 kHz
@@ -149,11 +151,45 @@ LANGUAGE_CODES = {"zh-TW": "zh", "en": "en"}
 # came in every slot state, mostly with the listener off, so they have another cause (runner.py logs them).
 VOICE_NICE = 5
 
-# Substrings of what Whisper writes (Simplified or Traditional Chinese, or English) when someone says they
-# have taken it. Any negation voids the match: "還沒吃完" is not "吃完".
+# How a patient says they have taken it, as speech-to-text writes it (5 Dec 2026: of 58 ways to say it 23 were heard,
+# and 「太好了」 or 「我要吃了」 counted). Judged clause by clause (done_phrase), Traditional folded to Simplified.
+# 吃晚了, 吃玩了 and 吃碗了 are how 吃完了 is misheard.
+_TAKEN_ZH = re.compile(
+    r"(?:吃|喝|吞|服用|服|用|呷|食)药?(?:完|掉|光|下去|过)|吞下|(?:吃|喝|吞|服用|药)了(?!一半|一点|一些|吗|没)"
+    r"|吃药?好(?=了|啦|啰|囉|咯|喔|哦|$)|吃(?:晚|玩|碗|万|萬|丸)(?=了|啦|囉|咯|喔)|[吃食]好矣|吃(?:囉|啰|咯)")
+_DONE_ALONE = re.compile(
+    r"(?:我|都|已经)*(?:(?:好|可以|ok|完成|结束|弄好)(?:了|啦|囉|啰|咯|喔|哦)+"
+    r"|(?:好了[啦喔哦啊呀吧耶囉啰]*){2,})")
+# Watch refusals: bare words need the whole utterance; a medicine clause may end in 不要.
+_REFUSAL_PARTICLES = r"[啦喔哦啊呀吧耶囉啰]*"
+_REFUSAL_ALONE = re.compile(r"(?:我?不要(?:不要)*|不想|免了)" + _REFUSAL_PARTICLES)
+_REFUSAL_TODAY = re.compile(r"我?今天不吃" + _REFUSAL_PARTICLES)
+_REFUSAL_MEDICINE_END = re.compile(r"(?:药|这个|太苦了).*?(?:我)?不要" + _REFUSAL_PARTICLES + r"$")
+# before the verb: not taken, or not yet; anywhere: a question, or something other than the medicine
+_NOT_YET_ZH = re.compile(r"没|不|未|别|要|该|該|等|快|想|准备|忘|如果|还在|待会|一下|再")
+# Across the whole utterance: another occasion cannot confirm this dose.
+_ANOTHER_TIME_ZH = re.compile(r"昨|大?前天|上次|上回|上个(?:礼拜|星期|月)|之前|以前|那天")
+_ANOTHER_TIME_EN = re.compile(r"\b(?:yesterday|last\s+(?:night|time|week)|the\s+other\s+day)\b")
+_ASKS_ZH = re.compile(r"吗|是不是|有没有|没有?$|多久|怎|谁|誰|什么|几")
+_FOOD_ZH = re.compile(r"水都?喝|饭|餐|粥|面包|点心|水果|零食|(?:完|了|过|光)(?:水|茶|牛奶|咖啡|汤|东西)")
+# polite words that hold a "not" of their own: 「不好意思我吃完了」
+_POLITE_ZH = re.compile(r"不好意思|没问题|没错|没关系|对不起|不客气|不小心")
+_TAKES_BACK_ZH = re.compile(r"(?:还)?(?:没|没有|不是|不对)[啦喔哦]?")
+# Who took it: the last person named before the verb (_someone_else). 5 Dec 2026: 「我兒子也吃過這個藥」 and
+# 「醫生說吃完要多喝水」 were heard as the patient's claim; 「你看我吃完了」 still is one. Not 阿嬤, 阿公, 奶奶 or
+# 爺爺: an elderly patient often calls themself that (「阿嬤吃完了」); not the 他 of 其他.
+_PERSON_ZH = re.compile(
+    r"我|你|您|(?<!其)他|她|牠|大家|别人|別人|人家|儿子|女儿|孩子|小孩|孙|孫|老伴|先生|太太|老公|老婆|爸|妈|媽|哥|姐"
+    r"|弟|妹|阿姨|叔|伯|朋友|邻居|鄰居|同学|同學|医生|醫生|医师|醫師|护士|護士|老师|老師|狗|猫|貓")
+_PERSON_EN = re.compile(r"\b(?:i|we|he|she|they|you|everyone|someone|somebody|nurse|doctor|my (?:son|daughter|wife"
+                        r"|husband|friend|mother|mom|father|dad|brother|sister|grandson|granddaughter|neighbou?r|dog|cat))\b")
+_TAKEN_EN = re.compile(r"\b(?:finished|done|took it|took them|taken|swallowed(?: it)?|had it|all gone"
+                       r"|took (?:my|the) (?:pills?|medicines?|meds|medication|tablets?))\b")
+_NOT_YET_EN = re.compile(r"\bnot\b|n't\b|\bnever\b|\b(?:almost|nearly|when|if|until|once|going to|gonna|let me"
+                         r"|are you|did you|have you|is it)\b")
+# The words the listener's log line calls "finished" when a claim was refused (done_decision).
 DONE_WORDS = ("吃完", "吃好", "吃了", "吃过", "吃過", "吞了", "吞下", "服用了", "好了", "完成",
               "finished", "done", "took it", "taken")
-NEGATIONS = ("没", "沒", "不", "未", "not", "n't", "haven", "didn")
 
 # The answer to the meal question (CONTRACT3 of 19 Oct 2026), as the speech-to-text writes it. Chinese forms are
 # matched with Traditional folded to Simplified (_MEAL_FOLD) and spaces and punctuation dropped, with or without
@@ -194,7 +230,7 @@ NEGATIONS = ("没", "沒", "不", "未", "not", "n't", "haven", "didn")
 #   吃了), as before the fourth review, and 「不要吃了」 stays "not_eaten" (要吃). 別再 and 不想再 hold no 要: 「別再吃了」 is "eaten".
 # - The yes followed by a negation is a "no" only as a whole clause ("Yes I haven't (yet)"): "Yes I haven't taken it
 #   yet" and "Yeah I didn't skip lunch" still start with a yes and are "eaten".
-_MEAL_FOLD = str.maketrans("還沒飯東餓過飽對藥嗎麼會準備馬猶點喫兒來後現", "还没饭东饿过饱对药吗么会准备马犹点吃儿来后现")
+_MEAL_FOLD = str.maketrans("還沒飯東餓過飽對藥嗎麼會準備馬猶點喫兒來後現個禮這", "还没饭东饿过饱对药吗么会准备马犹点吃儿来后现个礼这")
 NOT_EATEN_WORDS = ("還沒吃", "没吃", "沒吃", "沒有吃", "還沒有吃", "未吃", "還沒", "还没", "猶未", "還未", "未食")
 NOT_EATEN_PHRASES = ("haven't", "havent", "have not", "didn't", "didnt", "did not",   # an explicit "eaten" wins
                      "going to eat", "gonna eat", "about to eat", "eat later")
@@ -276,6 +312,13 @@ def meal_answer(text: str | None) -> str | None:
     return "eaten" if any(_ACK_CLAUSE.fullmatch(clause) for clause in clauses) else None
 
 
+def _someone_else(before: str, people: re.Pattern) -> bool:
+    """The last person named before the verb is not the patient (_PERSON_ZH, _PERSON_EN), and not one who only says
+    what the medicine is: 「醫生開的藥吃完了」 is the patient's."""
+    named = list(people.finditer(before))
+    return bool(named) and named[-1].group() not in ("我", "i", "we") and "的" not in before[named[-1].end():]
+
+
 def _asks_back(end: str) -> bool:
     """What ends a clause holds a question mark (？ or ?)."""
     return "?" in end or "？" in end
@@ -307,17 +350,44 @@ def _first_word(clause: str) -> str | None:
     return words[0] if words else None
 
 
+def _another_time(text: str | None) -> bool:
+    """One whole-utterance check shared by claim detection and its log reason."""
+    words = (text or "").lower().translate(_MEAL_FOLD)
+    return bool(_ANOTHER_TIME_ZH.search(words) or _ANOTHER_TIME_EN.search(words))
+
+
 def done_phrase(text: str | None) -> str | None:
-    """The "finished" word heard in a transcript, or None."""
-    text = (text or "").strip().lower()
-    if not text or any(word in text for word in NEGATIONS):
+    """The words in a transcript that say the medicine was taken, or None."""
+    # Decide within the watch's few seconds, including offline with local Whisper. The server's
+    # app/services/tool_intents.py claims_intake judges chat turns at a different moment, not this watch.
+    if _another_time(text):
         return None
-    return next((word for word in DONE_WORDS if word in text), None)
+    heard = None
+    for clause, end in re.findall(r"([^，,。.!！?？;；、\n]+)([，,。.!！?？;；、\n]*)", (text or "").lower().replace("’", "'")):
+        words = re.sub(r"\s+", "", clause)
+        # one character for one, so a match is at the same place in `words`
+        zh = _POLITE_ZH.sub(lambda polite: "_" * len(polite.group()), words.translate(_MEAL_FOLD))
+        if heard and _TAKES_BACK_ZH.fullmatch(zh):
+            return None   # 「吃了…沒有」
+        if heard or _asks_back(end):
+            continue
+        taken = _TAKEN_ZH.search(zh)
+        before = zh[:taken.start()] if taken else ""
+        if _DONE_ALONE.fullmatch(zh):
+            heard = words
+        elif taken and not (_NOT_YET_ZH.search(before) or _someone_else(before, _PERSON_ZH)
+                            or _ASKS_ZH.search(zh) or _FOOD_ZH.search(zh)):
+            heard = words[slice(*taken.span())]
+        elif ((english := _TAKEN_EN.search(clause)) and not _NOT_YET_EN.search(clause)
+              and not _someone_else(clause[:english.start()], _PERSON_EN)):
+            heard = english.group()
+    return heard
 
 
 def refusal_phrase(text: str | None) -> bool:
     """4 Dec 2026: a watched patient's refusal, in either Chinese script or English. Food is not medicine, and
-    finished words and 'not yet' are not refusals. Bare 不要 / 我不要 / 不想 count only as the whole utterance.
+    finished words and 'not yet' are not refusals. Bare refusals (including particles/repetition) need the whole
+    utterance; medicine clauses can end in 不要. Decide locally during the watch, including offline.
     This decides only the words; the listener still checks consent, the patient's presence, muting and echo before
     handing a refusal to the visit. No transcript is kept or logged."""
     words = (text or "").lower().replace("’", "'").translate(_MEAL_FOLD)
@@ -325,27 +395,30 @@ def refusal_phrase(text: str | None) -> bool:
     if any(word in plain for word in ("饭", "食物", "早餐", "午餐", "晚餐", "点心", "零食", "吃完", "吃过", "吃好")) \
             or re.search(r"\b(?:food|meal|breakfast|lunch|dinner|snack|finished)\b|\btook it\b", words):
         return False
-    return (plain in ("不要", "我不要", "不想")
+    return (bool(_REFUSAL_ALONE.fullmatch(plain) or _REFUSAL_TODAY.fullmatch(plain))
+            or any(_REFUSAL_MEDICINE_END.search(clause)
+                   for clause in re.split(r"[，,。.!！?？;；、\n]+", re.sub(r"\s+", "", words)))
             or any(word in plain for word in ("不想吃", "不要吃", "我不吃", "不吃药", "不吃了", "吃不下"))
             or bool(re.search(r"\bi\s+(?:don't\s+want\s+to|won't\s+take)\b|\bno\s*,?\s*thanks\b", words)))
 
 
 def done_decision(text: str | None) -> str:
     """What `done_phrase` made of a transcript, for the listener's log line (never the words): "accepted <word>",
-    "negation" (a finished word a negation voided), "refusal" or "no finished word"."""
+    "another day", "negation" (a finished word a negation voided), "refusal" or "no finished word"."""
     if refusal_phrase(text):
         return "refusal"
     word = done_phrase(text)
     if word is not None:
         return f"accepted {word}"
+    if _another_time(text):
+        return "another day"
     plain = (text or "").strip().lower()
     return "negation" if any(word in plain for word in DONE_WORDS) else "no finished word"
 
 
 def to_pcm16(samples) -> bytes:
     """Float samples in [-1, 1] as PCM16 little-endian bytes, what the server's POST /api/device/stt takes."""
-    clipped = np.clip(np.asarray(samples, dtype=np.float32), -1.0, 1.0)
-    return np.round(clipped * 32767).astype("<i2").tobytes()
+    return audio_format.to_pcm16(samples)
 
 
 def server_stt(app, loop, timeout: float = CLOUD_STT_SECONDS):
@@ -474,7 +547,7 @@ def make_vad(models_dir: Path):
     import sherpa_onnx
 
     config = sherpa_onnx.VadModelConfig()
-    config.silero_vad.model = str(models_dir / "silero_vad.onnx")
+    config.silero_vad.model = str(models_dir / VAD_MODEL)
     config.silero_vad.min_silence_duration = MIN_SILENCE_SECONDS
     config.silero_vad.min_speech_duration = MIN_SPEECH_SECONDS
     config.silero_vad.max_speech_duration = 8.0
@@ -560,6 +633,7 @@ class DoneListener:
         self._holds = 0
         self._released_at = float("-inf")   # when the robot last stopped speaking (listening resumes after a tail)
         self._heard: tuple[float, str] | None = None
+        self._watch_words: str | None = None
         self._refusals: list[float] = []
         self._answer: tuple[str | None, str] | None = None   # meal: (meal_answer of the first utterance, its source)
         self._mode = "done"
@@ -601,6 +675,7 @@ class DoneListener:
             if (active and not self._active) or mode != self._mode:
                 self._active_since = self.clock()
                 self._heard = self._answer = None
+                self._watch_words = None
                 self._refusals = []
                 self._segments = []
                 self._echo_dropped = self._unseen_dropped = 0
@@ -675,6 +750,12 @@ class DoneListener:
         "local"); a transcription that failed altogether is (None, "local"). None before that, and in another mode."""
         with self._lock:
             return self._answer if self._mode == "meal" else None
+
+    def take_watch_words(self) -> str | None:
+        """The newest non-claim words heard during this watch, handed over once."""
+        with self._lock:
+            words, self._watch_words = self._watch_words, None
+            return words
 
     def take_refusal(self, since: float) -> bool:
         """Consume one refusal from this watch, once only. Separate utterances still count when decoded between
@@ -1064,10 +1145,8 @@ class DoneListener:
             try:
                 text, source = self._transcribe(segment, transcribe, mode)
             except Exception as error:
-                if mode != "meal":
-                    raise
-                # the meal answer's transcription failed altogether: no answer, and the listener goes on
-                log.warning("the meal answer could not be transcribed (%s)", type(error).__name__)
+                # Every mode heard a segment but has no text; keep listening after a decoder failure.
+                log.warning("transcription failed (mode=%s, error=%s)", mode, type(error).__name__)
                 text, source = None, "local"
             decode = self.clock() - decode_from
             if self.on_segment is not None and self._listening():
@@ -1115,6 +1194,11 @@ class DoneListener:
                         self._refusals = (self._refusals + [self.clock()])[-MAX_QUEUED_SEGMENTS:]
                 elif (word := done_phrase(text)) is not None:
                     self._heard = (self.clock(), word)
+                    self._watch_words = None
+                elif mode == self._mode == "done" and not _another_time(text):
+                    words = without_filler(self._patients_words((text or "").strip(), began)).strip()
+                    if any(char.isalpha() for char in words):
+                        self._watch_words = words
                 done = self._mode == "done" and mode != "meal"
             if done:
                 self._log_done(speech, source, decode, done_decision(text))

@@ -9,9 +9,17 @@ import pytest
 from medcare_reachy.bridge.tests.fakes import BASE_WALL, Harness, dose, make_task
 
 
-def test_medicine_search_sweeps_gently_for_the_whole_search():
-    """0.18.26 (30 Nov 2026): 20° steps of 2 s every 3.5 s, from the seat to both sides and back, until the search
-    ends; no longer four fast 80° pans and a stop facing the seat at 10 s."""
+@pytest.mark.parametrize("late", [0.0, 0.6])   # a move may take longer than asked (media._gentle, the daemon)
+@pytest.mark.parametrize("seconds,move,yaws", [
+    (10, 0.8, [0, 20, 0, -20, 0]),                          # too short for the whole sweep: both sides, narrower
+    (16, 0.8, [0, 20, 40, 20, 0, -20, -40, -20]),
+    (24, 0.8, [0, 20, 40, 20, 0, -20, -40, -20, 0, 20, 40, 20]),
+    (30, 1.3, [0, 20, 40, 20, 0, -20, -40, -20, 0, 20, 40, 20]),
+    (60, 2.0, [0, 20, 40, 20, 0, -20, -40, -20] * 2 + [0, 20, 40]),
+])
+def test_medicine_sweep_follows_the_search_time(seconds, move, yaws, late):
+    """14 Dec 2026: the shorter the search time set on the dashboard, the faster each 20° step, until the search ends.
+    The head stands still 1.2 s after every step, whatever the pace, so that a face can be recognised."""
     from medcare_reachy.bridge.media import ReachyRobot
     from medcare_reachy.bridge.tests.fakes import FakeRobot
 
@@ -23,6 +31,7 @@ def test_medicine_search_sweeps_gently_for_the_whole_search():
         def set_head(self, pose, duration):
             self.yaws.append(math.degrees(math.atan2(pose[1, 0], pose[0, 0])))
             self.durations.append(duration)
+            h.clock.t += duration + late   # the loop waits for the move, as on the robot
             return True
 
         def hold_head(self):
@@ -33,15 +42,37 @@ def test_medicine_search_sweeps_gently_for_the_whole_search():
             ReachyRobot.look_around(self, *args)
 
     robot = HeadRecorder()
-    h = Harness(demo_task(), robot=robot)
+    h = Harness({**demo_task(), "search_seconds": seconds}, robot=robot)
     h.to_state("SEARCHING", step=0)
     h.tick()
-    for _ in range(8):
-        h.tick(3.5)
-    assert robot.yaws == pytest.approx([0, 20, 40, 20, 0, -20, -40, -20, 0])
-    assert robot.durations == [2.0] * 9
+    while h.slot.state == "SEARCHING" and len(robot.yaws) < len(yaws) and not h.slot.done:
+        steps = len(robot.yaws)
+        h.tick(1.19)
+        assert len(robot.yaws) == steps   # still, for the whole hold after the move's real end
+        h.tick(.02)
+    if not late:   # late moves leave time for fewer steps
+        assert len(robot.yaws) == len(yaws)
+    assert robot.yaws == pytest.approx(yaws[:len(robot.yaws)]) and len(robot.yaws) > 3
+    assert robot.durations == pytest.approx([move] * len(robot.yaws))
     assert max(abs(b - a) for a, b in zip(robot.yaws, robot.yaws[1:])) == pytest.approx(20)
-    assert "hold_head" not in h.robot.calls and not h.slot.done
+    assert "hold_head" not in h.robot.calls
+
+
+def test_a_resumed_search_sweeps_for_the_time_it_has_left():
+    """60 s of which 50 are gone: both sides in the last 10 s, not the long search's slow whole sweep."""
+    h = Harness({**demo_task(), "search_seconds": 60, "search_elapsed_seconds": 50})
+    paces = []
+    h.robot.look_around = lambda step, seconds=None: paces.append(seconds)
+    h.to_state("SEARCHING", step=0)
+    h.tick()
+    h.tick(5)
+    assert len(paces) == 2 and paces[0] == paces[1] == pytest.approx(10, abs=.5)
+
+
+def test_the_medicine_sweep_pace_has_one_owner():
+    bridge = Path(__file__).resolve().parents[1]
+    for name in ("medicine_sweep", "MEDICINE_SCAN_STEPS", "MEDICINE_SCAN_YAWS_DEG", "MEDICINE_SCAN_MOVE_SECONDS"):
+        assert [p.name for p in bridge.glob("*.py") if name in p.read_text(encoding="utf-8")] == ["media.py"], name
 
 
 def test_search_holds_its_pose_while_the_patient_identity_is_being_verified():
@@ -204,8 +235,8 @@ def test_absent_patient_announces_scans_calls_at_sixteen_and_explains_before_sle
     assert h.slot.done and h.slot.result == "medicine_patient_absent"
     assert h.robot.calls[-1] == "sleep"
     assert h.statuses() == ["searching", "not_found"]
-    # 0.18.26: scans at 0, 5, 10, 15.99, 25 and 29.99 s (a step every 3.5 s, at the next tick): the whole search
-    assert len([c for c in h.robot.calls if c.startswith("look_around")]) == 6
+    # scans at 0, 2.5, 5, 7.5, 10, 15.99, 25 and 29.99 s (the fake head moves at once: every tick 1.2 s later): the whole search
+    assert len([c for c in h.robot.calls if c.startswith("look_around")]) == 8
     assert h.robot.calls[-2:] == ["play_clip:medicine_not_found", "sleep"]
     assert not h.app.named("conversation_start")
 

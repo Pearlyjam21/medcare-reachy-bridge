@@ -1,3 +1,4 @@
+from medcare_reachy.bridge.live import FEATURES
 """The wake call's robot half (robot app 0.18.6, bridge/wake.py): the spotter with the server's keywords and pinned
 files, the idle ear (the voice detector's gate, the ring buffer, the utterance's bounds, the bounded queue), WakeCall
 (the heartbeat's arming, the post and every answer), AppClient.wake, the listener's idle hook and the runner. No
@@ -212,10 +213,10 @@ def test_the_ring_keeps_the_last_seconds_by_absolute_index_across_its_wrap():
     assert len(ring.slice(950, 990)) == 0
 
 
-def test_the_upload_is_padded_to_0_3_s_cut_to_8_s_and_never_odd():
+def test_the_upload_is_padded_to_0_3_s_cut_to_15_s_and_never_odd():
     assert len(bounded(b"\x01\x02" * 100)) == MIN_UPLOAD_BYTES == 9600
     long = bytes(range(256)) * 2000
-    assert len(bounded(long)) == MAX_UPLOAD_BYTES == 256000 and bounded(long) == long[-MAX_UPLOAD_BYTES:]
+    assert len(bounded(long)) == MAX_UPLOAD_BYTES == 480000 and bounded(long) == long[:MAX_UPLOAD_BYTES]
     assert len(bounded(b"\x00" * 10001)) == 10000
 
 
@@ -300,7 +301,7 @@ def feed(ear, audio, chunk=320):
 
 def test_a_name_at_the_start_of_speech_sends_from_before_the_speech_to_its_end():
     ear, heard = make_ear()
-    feed(ear, np.concatenate([silence(1.0), speech(1.5, marker_at=0.6), silence(2.0)]))
+    feed(ear, np.concatenate([silence(1.0), speech(1.5, marker_at=0.6), silence(2.2)]))
     (utterance,) = heard
     assert utterance.label == "小慈" and len(utterance.pcm) % 2 == 0
     # the hit came ~1.6 s into the stream: 1 s before it reaches back past the speech's start (1.0 s)
@@ -308,21 +309,22 @@ def test_a_name_at_the_start_of_speech_sends_from_before_the_speech_to_its_end()
     samples = np.frombuffer(utterance.pcm, "<i2")
     start = 1.6 + 320 / RATE - 1.0   # the hit is known at the end of the chunk that held it
     assert start <= 1.0 and np.count_nonzero(samples[:int((1.0 - start) * RATE) - 10]) == 0
-    # it ends once the voice detector says the speech is over (0.5 s after it), before hit + 1.5 s
-    assert 2.0 + 0.5 <= start + utterance.seconds < 1.6 + POST_HIT_SECONDS
+    # The detector includes its own quiet tail; the turn then waits END_PAUSE_SECONDS.
+    assert start + utterance.seconds == pytest.approx(
+        ear._speech_end / RATE + wake.END_PAUSE_SECONDS, abs=0.01)
     assert ear.hits == 1
 
 
-def test_a_name_at_the_end_of_a_long_sentence_reaches_back_at_most_3_s():
+def test_a_name_at_the_end_of_a_long_sentence_reaches_back_at_most_6_s():
     ear, heard = make_ear()
-    feed(ear, np.concatenate([silence(1.0), speech(3.5, marker_at=3.3), silence(2.0)]))
+    feed(ear, np.concatenate([silence(1.0), speech(7.0, marker_at=6.8), silence(2.2)]))
     (utterance,) = heard
     assert utterance.hit_ms == int(PRE_HIT_MAX_SECONDS * 1000)
 
 
 def test_a_name_a_short_while_into_speech_reaches_back_to_just_before_the_speech():
     ear, heard = make_ear()
-    feed(ear, np.concatenate([silence(1.0), speech(2.5, marker_at=1.8), silence(2.0)]))
+    feed(ear, np.concatenate([silence(1.0), speech(2.5, marker_at=1.8), silence(2.2)]))
     (utterance,) = heard
     # the speech began at 1.0 s and the name ~1.8 s later: more than PRE_HIT_SECONDS back, to SPEECH_LEAD_SECONDS
     # before the voice detector's start of the speech (known to its 32 ms window)
@@ -332,11 +334,93 @@ def test_a_name_a_short_while_into_speech_reaches_back_to_just_before_the_speech
     assert SPEECH_LEAD_SECONDS - 0.04 <= first_sound <= SPEECH_LEAD_SECONDS + 0.04
 
 
-def test_talk_that_goes_on_after_the_name_is_cut_1_5_s_after_the_hit():
+def test_talk_that_goes_on_after_the_name_waits_for_the_turn_to_end():
     ear, heard = make_ear()
-    feed(ear, np.concatenate([silence(1.0), speech(6.0, marker_at=0.5), silence(1.0)]))
+    feed(ear, np.concatenate([silence(1.0), speech(6.0, marker_at=0.5), silence(2.2)]))
     (utterance,) = heard
-    assert utterance.seconds == pytest.approx(utterance.hit_ms / 1000 + POST_HIT_SECONDS, abs=0.001)
+    assert utterance.seconds > 6.0
+    assert ear._capture is None
+
+
+class CountVad:
+    """Detector speech intervals in absolute samples; no model, wall clock or silence hangover."""
+
+    def __init__(self, intervals):
+        self.intervals = [(int(start * RATE), int(end * RATE)) for start, end in intervals]
+        self.reset()
+
+    def reset(self):
+        self.fed = 0
+
+    def accept_waveform(self, samples):
+        self.fed += len(samples)
+
+    def is_speech_detected(self):
+        return any(start < self.fed <= end for start, end in self.intervals)
+
+    def empty(self):
+        return True
+
+
+@pytest.mark.parametrize("intervals, hit, total, capped", [
+    ([(1.0, 2.0), (2.6, 5.0), (5.6, 8.0)], 1.6, 10.0, False),  # name, long sentence, 0.6 s pauses
+    ([(1.0, 4.0), (4.6, 5.5)], 5.0, 7.5, False),              # request, comma, name at the end
+    ([(1.0, 2.0), (3.0, 5.0)], 1.6, 7.0, False),              # name, 1 s pause, request
+    ([(1.0, 2.0), (4.0, 6.0)], 1.6, 8.0, False),              # 2 s pause ends the first turn
+    ([(1.0, 22.0)], 1.6, 24.0, True),                         # keep the start of a turn over 15 s
+])
+def test_capture_keeps_the_hits_turn_and_caps_its_end(intervals, hit, total, capped, monkeypatch):
+    vad = CountVad(intervals)
+    heard, completed, bounded_lengths = [], [], []
+    original_bounded = wake.bounded
+
+    def record_bound(pcm):
+        bounded_lengths.append(len(pcm))
+        return original_bounded(pcm)
+
+    monkeypatch.setattr(wake, "bounded", record_bound)
+    spotter = MarkerSpotter()
+    ear = WakeEar(spotter, vad_factory=lambda: vad,
+                  on_utterance=lambda utterance: (heard.append(utterance), completed.append(ear._ring.end)))
+    ear.arm(float("inf"))
+    audio = silence(total)
+    for start, end in intervals:
+        audio[int(start * RATE):int(end * RATE)] = 0.2
+    audio[int(hit * RATE)] = 0.9
+    feed(ear, audio)
+    (utterance,) = heard
+    # feed() uses 320-sample chunks: the marker is reported at that chunk's end.
+    hit_sample = (int(hit * RATE) // 320 + 1) * 320
+    first_onset = (int(intervals[0][0] * RATE) // wake.VAD_WINDOW + 1) * wake.VAD_WINDOW
+    turn_start = first_onset - int(wake.VAD_MIN_SPEECH_SECONDS * RATE)
+    start = max(0, hit_sample - int(PRE_HIT_MAX_SECONDS * RATE),
+                min(hit_sample - int(PRE_HIT_SECONDS * RATE), turn_start - int(SPEECH_LEAD_SECONDS * RATE)))
+    assert utterance.hit_ms == round((hit_sample - start) * 1000 / RATE)
+    # The 2 s pause ends this capture before the second interval; shorter pauses keep all intervals.
+    last = intervals[0][1] if intervals == [(1.0, 2.0), (4.0, 6.0)] else intervals[-1][1]
+    last_speech = int(last * RATE) // wake.VAD_WINDOW * wake.VAD_WINDOW
+    end = start + int(wake.MAX_UPLOAD_SECONDS * RATE) if capped else (
+        last_speech + int(wake.END_PAUSE_SECONDS * RATE))
+    assert utterance.pcm == wake.to_pcm16(audio[start:end])
+    assert bounded_lengths == [(end - start) * 2]
+    assert bounded_lengths[0] <= MAX_UPLOAD_BYTES   # bounded() never needs to trim this capture
+    assert end <= completed[0] < end + wake.VAD_WINDOW + 320
+    if capped:
+        assert utterance.seconds == wake.MAX_UPLOAD_SECONDS
+        assert np.max(np.frombuffer(utterance.pcm, "<i2")) > 20000   # name marker still present
+
+
+def test_the_owners_turn_limits_and_ring_history():
+    assert (wake.END_PAUSE_SECONDS, PRE_HIT_MAX_SECONDS, wake.MAX_UPLOAD_SECONDS) == (1.5, 6.0, 15.0)
+    assert wake.RING_SECONDS >= PRE_HIT_MAX_SECONDS + wake.MAX_UPLOAD_SECONDS + wake.SPOT_LEAD_SECONDS
+
+
+def test_the_upload_limit_equals_the_servers_wake_limit():
+    server = SERVER_SIDE_TALK.with_name("wake.py")
+    if not server.is_file():
+        pytest.skip("the server's working copy is not on this machine")
+    source = server.read_text(encoding="utf-8")
+    assert float(re.search(r"^MAX_SECONDS\s*=\s*([\d.]+)", source, re.M).group(1)) == wake.MAX_UPLOAD_SECONDS == 15.0
 
 
 def test_the_gate_keeps_the_spotter_resting_in_silence_and_starts_it_before_the_speech():
@@ -346,7 +430,7 @@ def test_the_gate_keeps_the_spotter_resting_in_silence_and_starts_it_before_the_
     assert spotter.streams == 0 and spotter.fed == 0 and ear.spotted_seconds == 0
     assert ear.audio_seconds == pytest.approx(5.0)
     # a name said right as the speech begins, before the voice detector can say so (0.25 s): the lead catches it
-    feed(ear, np.concatenate([speech(1.0, marker_at=0.05), silence(2.0)]))
+    feed(ear, np.concatenate([speech(1.0, marker_at=0.05), silence(2.2)]))
     assert spotter.streams == 1 and len(heard) == 1
     assert 1.0 < ear.spotted_seconds < 3.0   # from SPOT_LEAD_SECONDS before the speech to a tail after its end
 
@@ -374,7 +458,7 @@ def test_the_spotter_starts_half_a_second_before_a_late_onset_so_a_name_said_fir
     ear = WakeEar(spotter, vad_factory=LateVad, on_utterance=heard.append, hits_allowed=lambda: True)
     ear.arm(float("inf"))
     start = 32 * wake.VAD_WINDOW   # the speech begins on a window's edge (1.024 s)
-    feed(ear, np.concatenate([np.zeros(start, np.float32), speech(1.0, marker_at=0.1), silence(2.0)]))
+    feed(ear, np.concatenate([np.zeros(start, np.float32), speech(1.0, marker_at=0.1), silence(2.2)]))
     # the detector says speech at the end of its 18th loud window; the ear reckons the start 0.25 s back from there,
     # 0.33 s after the true start, and the spotter begins SPOT_LEAD_SECONDS before that: before the true start
     reckoned = (32 + LateVad.ONSET_WINDOWS) * wake.VAD_WINDOW - int(wake.VAD_MIN_SPEECH_SECONDS * RATE)
@@ -410,7 +494,7 @@ def test_a_voice_detector_that_does_not_load_means_decoding_everything(caplog):
 
 def test_a_hit_while_an_answer_is_awaited_starts_nothing():
     ear, heard = make_ear(allowed=lambda: False)
-    feed(ear, np.concatenate([silence(1.0), speech(1.5, marker_at=0.6), silence(2.0)]))
+    feed(ear, np.concatenate([silence(1.0), speech(1.5, marker_at=0.6), silence(2.2)]))
     assert heard == [] and ear.ignored == 1 and ear.hits == 0
 
 
@@ -485,7 +569,7 @@ def test_the_ears_own_thread_takes_the_chunks_and_hands_over_the_utterance():
     ear.start()
     try:
         ear.arm(float("inf"))
-        audio = np.concatenate([silence(0.5), speech(1.0, marker_at=0.5), silence(1.5)])
+        audio = np.concatenate([silence(0.5), speech(1.0, marker_at=0.5), silence(2.2)])
         for start in range(0, len(audio), 320):
             ear.feed(audio[start:start + 320])
             time.sleep(0.0005)
@@ -858,6 +942,29 @@ def test_closing_disarms_and_gives_up_a_post_under_way():
     assert not ear.armed and not call.posting and call.answers == []
 
 
+def test_a_pat_on_the_head_wakes_like_the_name_and_only_while_the_name_would():
+    call, ear, clock = wake_call()
+
+    async def pat():
+        felt = call.touched()
+        await asyncio.sleep(0)
+        await asyncio.gather(*call._tasks)
+        return felt
+
+    call.heartbeat({**ALLOWED, "mic_muted": True})
+    call.sync(None)
+    assert asyncio.run(pat()) is False and call.app.calls == []      # she could not hear an answer
+
+    async def allowed():
+        call.heartbeat(ALLOWED)
+        call.sync(None)
+        return await pat(), await pat()                              # the second one within the gap
+
+    assert asyncio.run(allowed()) == (True, False)
+    assert call.app.calls == [{"bytes": 0, "language": "zh-TW", "word": "touch", "request_id": "req-1"}]
+    assert call.answers == ["woke"]
+
+
 # ── AppClient.wake ───────────────────────────────────────────────────────
 def wake_client(handler):
     return AppClient("http://app:8001", "rdv1.token", transport=httpx.MockTransport(handler))
@@ -882,6 +989,17 @@ def test_the_wake_request_is_raw_pcm16_with_language_word_and_request_id():
                     "auth": "Bearer rdv1.token", "body": b"\x01\x00\x02\x00",
                     "params": {"language": "zh-TW", "word": "小慈",
                                "request_id": "0b7c1a64-6d3f-4c55-9a4b-2a3e8e0f8b11"}}
+
+
+def test_a_wake_without_audio_says_it_was_a_touch():
+    seen = []
+
+    async def scenario():
+        async with wake_client(lambda request: seen.append(request) or httpx.Response(200, json={"task_id": "t"})) as client:
+            return await client.wake(b"", "zh-TW", "touch", "r")
+
+    assert asyncio.run(scenario()).task_id == "t"
+    assert seen[0].url.params["touch"] == "true" and seen[0].content == b""
 
 
 @pytest.mark.parametrize("response, answer", [
@@ -1017,12 +1135,12 @@ def beat(runner):
 def test_the_heartbeat_announces_wake_call_only_while_it_is_usable():
     runner, call, _, _, app = wake_runner(ALLOWED)
     beat(runner)
-    assert app.payloads[-1]["features"] == ["react", "footing", "family_call", "wake_call"]
+    assert app.payloads[-1]["features"] == [*FEATURES, "family_call", "wake_call"]
     off = Listener()
     off.available = False
     runner, _, _, _, app = wake_runner(ALLOWED, listener=off)
     beat(runner)
-    assert app.payloads[-1]["features"] == ["react", "footing", "family_call"]
+    assert app.payloads[-1]["features"] == [*FEATURES, "family_call"]
 
 
 def test_every_heartbeat_answer_arms_or_disarms_also_while_idle():

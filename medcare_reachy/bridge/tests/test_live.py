@@ -198,7 +198,7 @@ def test_the_chat_connects_with_the_robot_key_and_says_start_first():
     assert outcome == LiveOutcome("ended", "goodbye", None, False)
     assert chat.connected == [("ws://app:8001/api/device/conversations/live", {"Authorization": "Bearer rdv1.token"})]
     assert chat.sent()[0] == {"type": "start", "task_id": "task-1", "language": "zh-TW", "rate": 16000,
-                              "bridge_version": __version__, "features": ["react", "footing"]}
+                              "bridge_version": __version__, "features": list(live.FEATURES)}
     assert chat.robot.calls[0] == "start_live_audio" and chat.robot.calls[-1] == "stop_live_audio"
     assert chat.socket.closed
 

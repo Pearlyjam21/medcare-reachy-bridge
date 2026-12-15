@@ -145,7 +145,7 @@ passed its Check. Otherwise check-ins work as before.
 - The robot sends what its microphone hears to the MedAiCarePlus server as it hears it, and plays the voice the server
   sends back. The server talks with GPT-Live; the OpenAI key stays on the server.
 - Reachy no longer waits for its own speech-to-text (about 9 seconds a turn): GPT-Live answers by itself.
-- The server holds the start of every reply for half a second and can stop Reachy's voice at once. When the patient
+- The server holds the start of every reply for 1.2 seconds and can stop Reachy's voice at once. When the patient
   talks about harming themselves, Reachy says the help line in its own voice and family are alerted, as in the text
   chat.
 - While the chat runs, the server checks every 10 seconds that the robot is still paired and that the patient's
@@ -159,6 +159,33 @@ passed its Check. Otherwise check-ins work as before.
 - One sound owner: the app's speech listener pauses during the live chat, and Reachy's own lines go through the same
   speaker queue as GPT-Live's voice.
 - It uses the `websockets` package, which the robot's apps environment already has.
+
+## The medicine search's head sweep (awaiting live validation)
+
+The dashboard's search time sets the pace: `media.medicine_sweep` is its only owner. A 20° step takes 0.8 s (a search
+of 24 s or less) to 2 s (38.4 s or more), 1.3 s at the default 30 s. After each step really ends the head stands still
+`MEDICINE_SCAN_HOLD_SECONDS` (1.2 s), so that a face can be recognised. A search under 16 s turns 20° to each side
+instead of 40°. A resumed search is paced by the time it has left.
+
+## Listen while talking (0.18.44, awaiting live validation)
+
+The robot announces `barge_in` and enables it only when the server acknowledges it in `ready`.
+`bridge/live_listening.py` owns residual echo filtering and speech-state reports. It feeds the existing
+`petting.SpeakerEchoFilter` the exact PCM blocks pushed to the speaker, including fades. The hardware XMOS
+AEC remains the first echo canceller. The same cleaned microphone frame goes to the server and the VAD;
+there is no second microphone reader. Filtering runs off the event loop.
+
+Every VAD start is reported before its speech state, including restarts within a second. While speech continues,
+state reports come at most every 0.25 seconds, followed by a false edge. The server alone decides whether the
+speech belongs to the patient using its existing energy and attention gates. It preserves an unheard reply
+through a 1.2-second quiet grace; accepted speech over a playing GPT-Live reply sends a barge-in flush that
+clears both the local queue and the SDK queue. GPT-Live keeps receiving the cleaned patient audio.
+
+Relay lines and the help line remain protected, including their playback tail; a delayed barge-in flush cannot
+cut them. An old server retains the old echo/onset guards. If an interrupted reply is not replaced after the
+server's recovery wait, it sends the cached repeat line and falls back to text chat. The repeat clip must be
+present. Echo-only rejection, double talk, long pauses, CPU cost and the complete recovery path still need
+measurement on the robot; passing synthetic tests does not establish real-room echo rejection.
 
 ## No Matcha (0.18.0, test)
 
@@ -233,6 +260,13 @@ the new ones.
 
 ## Status
 
+- **0.18.42** (7 Dec 2026): after a failed task poll the runner asks tasks/current before tasks/next. 小慈's Wi-Fi moved to another access point while tasks/next answered with a wake call's lease: the reply was lost, the task stayed leased on the server (tasks/next never hands it out again), she went back to sleep and every new call was busy until the lease lapsed. tasks/current hands the lost lease back, as after a restart.
+- **0.18.43** (8 Dec 2026): the motor fault check is off (`media.MOTOR_FAULT_CHECK`, the user's choice). A motor error (a failed motion call, the daemon's backend error or a rising count of motor communication errors) is logged once per kind until the next wake and stops nothing, so 小慈 is never left standing after goodbye and a pulled antenna does not freeze her; motors not known to be on still stop the gaze. True brings the check back.
+- **0.18.41** (7 Dec 2026): the head-sag check is off (`gestures.GAZE_SAG_CHECK`, the user's choice): with check-in gestures on again it tripped on 小慈's own moves in every chat (9.1-13.4° from the target) and then refused every motion until the next wake, the sleep move included, so she stayed standing after goodbye. A motor fault the daemon reports and motors not known to be on still stop every motion.
+- **0.18.40** (7 Dec 2026): while 小慈 watches a medicine being taken, what the patient says (other than "I'm done") gets a short reply in the live voice through a text chat started with watch=true (bridge/watch_chat.py); the wake call waits until an older adult has finished (a pause under 1.5 s does not end the call, it looks back up to 6 s for a name said at the end, up to 15 s); refusals such as 「我不要啦」, 「免了啦」, 「我今天不吃」 and a repeated 「好了好了」 are understood; about a dozen rules moved to one owner each, each with a guard test.
+- **0.18.39** (5 Dec 2026): "not eaten yet" postpones only the medicines taken after a meal; the others are prompted at once in the same visit (before, it postponed every medicine, before-meal ones too). The meal flag is read in one place (`_waits_for_meal`, guarded by a test) and `_to_prompt` alone leaves postponed doses out. 「我吃過藥了，昨天吃的」 and other claims that name another day (昨天, 前天, 上次, last night...) are no longer today's dose: one pattern, `_ANOTHER_TIME_ZH`/`_EN`, checked across the whole sentence. A failed transcription no longer stops the listener: in every mode it is logged once (mode and error type, never the words) and counts as nothing heard. The heartbeat's robot_reachable now means the daemon answers (media_status), not only that the SDK once connected; an outage is logged once, and once when it ends. The body-language test (POST /api/express) holds the robot's motion: a visit or a family call leased meanwhile starts once the test is over, and a wake call or a second test is refused.
+- **0.18.38** (5 Dec 2026): in a chat the head looks up at most 5° (was 10°) while it follows the face: at 10° up it sagged, and the motor latch then refused the sleep move, so 小慈 stayed standing after the chat.
+- **0.18.37** (5 Dec 2026): hears many more ways to say the medicine was taken, and no longer takes "that's great" or "I'm about to" for it; a face lost before the prompt is invited back instead of ending the visit silently; family's late "not taken" is passed on in the next visit; words that are a risk said while taking medicine (「我不想活了」) get the help line, which the server sends with the camera's answer after alerting family; talk of someone else's medicine (「我兒子也吃過這個藥」) is no longer taken for the patient's "I finished".
 - **0.18.36** (4 Dec 2026): skipped doses end quietly; a patient's first refusal gets encouragement, a second asks family to help and leaves the dose open.
 - **0.18.35** (4 Dec 2026): that search looks straight ahead first and no longer opens with the medicine-time line.
 - **0.18.34** (4 Dec 2026): after family says a dose was not taken, the search for the patient has its own time (it kept the

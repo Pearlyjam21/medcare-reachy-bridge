@@ -15,6 +15,7 @@ import json
 import logging
 from pathlib import Path
 
+from medcare_reachy.bridge.background_tasks import track_task
 from medcare_reachy.bridge.media import read_wav
 
 log = logging.getLogger(__name__)
@@ -152,8 +153,7 @@ class LineCache:
         if not wanted:
             return None
         task = asyncio.create_task(self._refresh(wanted), name="line-refresh")
-        self._tasks.add(task)
-        task.add_done_callback(self._tasks.discard)
+        track_task(task, self._tasks)
         return task
 
     async def _refresh(self, ids: list[str]) -> None:

@@ -14,7 +14,7 @@ from medcare_reachy.bridge.session import DONE_GRACE, REFUSE_ENCOURAGE, RETRY_LI
 from medcare_reachy.bridge.tests.fakes import Harness, dose, make_task
 from medcare_reachy.bridge.tests.test_voice import wait_for
 from medcare_reachy.bridge.tests.test_voice_cloud import cloud_listener, done_lines, speak
-from medcare_reachy.bridge.voice import refusal_phrase
+from medcare_reachy.bridge.voice import _MEAL_FOLD, refusal_phrase
 
 
 @pytest.mark.parametrize("stats", [
@@ -55,6 +55,32 @@ def test_refusal_words(text):
 @pytest.mark.parametrize("text", NOT_REFUSALS)
 def test_other_words_are_not_refusals(text):
     assert not refusal_phrase(text)
+
+
+@pytest.mark.parametrize("folded", [False, True])
+@pytest.mark.parametrize("text,refused", [
+    ("我不要啦", True), ("不要啦", True), ("免了啦", True), ("免了", True), ("我今天不吃", True),
+    ("這個我不要", True), ("太苦了我不要", True), ("我不要吃啦", True), ("不要不要", True),
+    ("我不想吃啦", True), ("今天不想吃", True), ("算了，不吃了", True),
+    ("我吃完了", False), ("我不要喝水", False), ("我不要冰的水", False), ("吃好了", False),
+    ("我不要你走", False), ("不要急", False), ("不要緊", False), ("我不要等太久", False),
+    ("等一下再吃", False), ("我還沒吃", False),
+    ("這個藥我不要喔", True), ("藥不要啦", True), ("太苦了，不要喝水", False),
+    ("這個我不要喝水", False), ("我不想吃飯啦", False), ("我不吃藥，吃過了", False),
+])
+def test_older_adults_watch_refusals_in_both_scripts(text, refused, folded):
+    assert refusal_phrase(text.translate(_MEAL_FOLD) if folded else text) is refused
+
+
+@pytest.mark.parametrize("folded", [False, True])
+@pytest.mark.parametrize("particle", ["", "啦", "喔", "哦", "啊", "呀", "吧", "耶", "囉"])
+@pytest.mark.parametrize("text", ["不要", "我不要", "不想", "不要不要"])
+def test_bare_refusals_allow_particles_but_not_another_object(text, particle, folded):
+    words = text + particle
+    if folded:
+        words = words.translate(_MEAL_FOLD)
+    assert refusal_phrase(words)
+    assert not refusal_phrase(words + "喝水")
 
 
 def watching(language="zh-TW"):

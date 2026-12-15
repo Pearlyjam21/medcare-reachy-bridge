@@ -200,7 +200,8 @@ def test_express_is_refused_with_the_gestures_switch_off_and_without_motion():
 def test_the_express_test_runs_the_whole_show_on_an_idle_robot_and_is_refused_while_busy(monkeypatch):
     monkeypatch.setattr(service_module.time, "sleep", lambda seconds: None)
     robot = FakeRobot()
-    runner = type("Runner", (), {"robot": robot, "slot": None})()
+    from medcare_reachy.bridge.runner import Runner
+    runner = Runner(app=None, robot=robot, clips=None, stream=None)
     svc = service_module.BridgeService.__new__(service_module.BridgeService)
     svc._lock, svc._runner = threading.Lock(), runner
     answer = svc.express("concern", "downcast1", 4)
@@ -212,8 +213,10 @@ def test_the_express_test_runs_the_whole_show_on_an_idle_robot_and_is_refused_wh
     with pytest.raises(service_module.ServiceBusy, match="idle"):
         svc.express("joy", None)
     runner.slot = None
-    with pytest.raises(service_module.ServiceBusy, match="unknown affect"):
+    assert ", ".join(AFFECTS) + " or null" == "concern, joy or null"
+    with pytest.raises(service_module.ServiceBusy) as error:
         svc.express("rage", None)
+    assert str(error.value) == "unknown affect 'rage': concern, joy or null"
     svc._runner = None
     with pytest.raises(service_module.ServiceBusy, match="not running"):
         svc.express(None, None)

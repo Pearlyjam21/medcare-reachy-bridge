@@ -14,8 +14,7 @@ from pathlib import Path
 import numpy as np
 
 from medcare_reachy.bridge import vision
-
-SERVER_FPS_MIN = 12.0
+from medcare_reachy.bridge.config import SERVER_FPS_MIN
 
 
 def time_model(model: "vision.OnnxModel", runs: int) -> float:

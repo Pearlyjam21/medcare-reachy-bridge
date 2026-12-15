@@ -4,6 +4,7 @@ import httpx
 import numpy as np
 
 from medcare_reachy.bridge import __version__
+from medcare_reachy.bridge.live import FEATURES
 from medcare_reachy.bridge import runner as runner_module
 from medcare_reachy.bridge.app_client import AppUnreachable, NotAuthorised, SessionLost
 from medcare_reachy.bridge.camera_watch import CameraWatchdog
@@ -524,8 +525,8 @@ class StubSlot:
     def stop(self, reason, abort=True):
         self.stopped = (reason, abort)
 
-    def medicine_due(self, handoff=False):
-        self.medicine += 1
+    def medicine_due(self, handoff=False, *, due=True):
+        self.medicine += int(due)
 
 
 def heartbeat_runner(app):
@@ -541,7 +542,7 @@ def test_heartbeat_payload_and_stop_all():
     asyncio.run(runner.heartbeat_once())
     assert app.payloads == [{"robot_reachable": True, "landmark_fps": 14.8, "vision_fps": 4.9,
                              "bridge_version": __version__, "missing_clips": 2,
-                             "features": ["react", "footing", "family_call"], "companion": False,
+                             "features": [*FEATURES, "family_call"], "companion": False,
                              "microphone_volume": None}]   # no microphone switch: no volume
     assert app.cameras == [StubCamera.SNAPSHOT]
     assert runner.slot.stopped == ("stop_all", True)
@@ -834,6 +835,46 @@ def test_after_failing_closed_on_app_loss_the_held_task_is_resumed_via_tasks_cur
     runner._pause = no_pause
     asyncio.run(runner._task_loop())
     assert app.calls == ["tasks_current", "slot", "tasks_current", "tasks_current", "slot", "tasks_next"]
+
+
+def test_after_a_failed_poll_a_lease_whose_answer_was_lost_comes_back_via_tasks_current():
+    """7 Dec 2026: 小慈's Wi-Fi moved to another access point while tasks/next answered with a wake call's lease. The
+    poll timed out, the task stayed leased on the server (tasks/next never hands it out again), 小慈 went back to
+    sleep and every new call was busy until the lease lapsed. After a failed poll tasks/current comes first."""
+    class LoopApp:
+        def __init__(self):
+            self.calls = []
+            self.unreachable_since = None
+
+        async def tasks_current(self):
+            self.calls.append("tasks_current")
+            if self.calls.count("tasks_current") == 2:
+                return make_task([dose(1)], status="leased")   # the lease whose answer was lost
+            return None
+
+        async def tasks_next(self, wait):
+            self.calls.append("tasks_next")
+            if self.calls.count("tasks_next") == 1:
+                raise AppUnreachable("GET /api/device/tasks/next: ReadTimeout('')")
+            runner.stopping.set()
+
+    class Result:
+        result = "completed"
+
+    app = LoopApp()
+    runner = Runner(app=app, robot=FakeRobot(), clips=FakeClips(), stream=FakeStream(), run_blocking=inline)
+
+    async def fake_run_slot(task):
+        app.calls.append(f"slot:{task['status']}")
+        return Result()
+
+    async def no_pause(seconds):
+        return None
+
+    runner.run_slot = fake_run_slot
+    runner._pause = no_pause
+    asyncio.run(runner._task_loop())
+    assert app.calls == ["tasks_current", "tasks_next", "tasks_current", "slot:leased", "tasks_next"]
 
 
 # ── the server as the runner sees it (the settings page's "server" block) ──

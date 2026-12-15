@@ -44,7 +44,11 @@ MEDICINE_GAZE_LIMITS = {"yaw": (-25.0, 25.0), "pitch": (-5.0, 12.0)}
 MEDICINE_GAZE_SPEED = 10.0  # degrees/s; the chat keeps GAZE_MAX_SPEED_DEG
 
 # The chat's following (ChatFollower, 0.18.5)
-CHAT_SETTLE_SECONDS = 0.8     # boxes count only once the gaze has stood still this long
+# At most 5° up, as the medicine visit (0.18.38, the user's choice of 5 Dec 2026): at GAZE_LIMITS' 10° up the head
+# sagged 8.0-8.3° in two chats that day, and the motor latch then refused the sleep move, so the robot stayed standing
+# after the chat. GAZE_LIMITS stays the cap on everything the gesture stream adds up.
+CHAT_GAZE_LIMITS = {"yaw": (-25.0, 25.0), "pitch": (-5.0, 12.0)}
+CHAT_SETTLE_SECONDS = 0.8    # boxes count only once the gaze has stood still this long
 CHAT_DEADBAND_DEG = 4.0       # the face's direction this far (or more) from the gaze asked for ...
 CHAT_CONFIRM_BOXES = 2        # ... on this many fresh boxes in a row: the gaze turns to it
 CHAT_LOST_HOLD_SECONDS = 5.0  # no verified face this long: the gaze eases back to the front

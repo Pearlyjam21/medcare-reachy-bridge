@@ -1,9 +1,11 @@
 """The quick fixes 2 of 19 Oct 2026 (CONTRACT2.md, robot app 0.17.0): 「{name}，您有吃飯了嗎？」 before the prompt of an
 after-meal dose at lunch or dinner (item 2), and the line after the camera's intake event by its confidence (item 3);
-the quick fixes 3 of the same day (CONTRACT3.md): Reachy listens for the answer, and a "not eaten yet" ends the intake
-with 「{name}，這個藥要吃完飯後再吃喔。等您吃過飯，我再來陪您吃藥。」 and rest."""
+the quick fixes 3 of the same day (CONTRACT3.md): Reachy listens for the answer, and a "not eaten yet" postpones after-meal doses
+with 「{name}，這個藥要吃完飯後再吃喔。等您吃過飯，我再來陪您吃藥。」 and rest when no other doses remain."""
 
+import ast
 import logging
+from pathlib import Path
 
 import pytest
 
@@ -329,7 +331,7 @@ def test_an_answer_never_decoded_ends_the_window_at_its_limit(caplog):
 
 @pytest.mark.parametrize("answer", ["kept", "unchanged"])
 def test_not_eaten_says_the_fresh_copy_files_nothing_and_rests_without_a_check_in(tmp_path, answer):
-    h = asked(after_meal(1), dose(2), after_meal(3, stats="taken"), checkin=True)   # a check-in would be allowed
+    h = asked(after_meal(1), after_meal(2), after_meal(3, stats="taken"), checkin=True)   # a check-in would be allowed
     h.lines.files["meal_not_yet"] = (tmp_path / "meal_not_yet.wav", "k1")
     h.lines.files["wind_down"] = (tmp_path / "wind_down.wav", "k1")
     h.lines.answers["meal_not_yet"] = answer
@@ -647,3 +649,45 @@ def test_a_stop_during_the_cheer_says_no_line():
 
 def test_the_intake_lines_are_kept_in_the_live_voice():
     assert {"intake_low", "intake_mid", "intake_high"} <= set(LINE_IDS)
+
+
+@pytest.mark.parametrize("other", [dose(2), after_meal(2, flag=False)])
+@pytest.mark.parametrize("meal_first", [True, False])
+def test_not_eaten_postpones_only_after_meal_doses_and_finishes_the_other_dose(other, meal_first):
+    doses = [after_meal(1), other] if meal_first else [other, after_meal(1)]
+    h = asked(*doses)
+    h.voice.answers("not_eaten")
+    h.tick()
+    assert h.slot.state == "MED_PROMPT" and not h.slot.meal_not_yet_said
+    assert h.slot.meal_postponed == {1} and h.slot.outcomes == {1: "meal_not_eaten"}
+    assert h.speaker.said[-1].endswith(MEAL_NOT_YET)
+    h.verify_and_prompt()
+    assert prompted(h) == ["med_prompt:20"] and h.slot.state == "WATCHING"
+    h.see(identity_status="verified", recorded={"event_id": "ev1", "status": "taken"})
+    h.tick()
+    h.to_state("WIND_DOWN")
+    h.tick()
+    assert h.slot.done and not h.slot.meal_not_yet_said
+    assert prompted(h) == ["med_prompt:20"] and len(dose_sessions(h)) == 1
+    assert "wind_down" in h.clips.played
+    assert h.app.named("task_status")[-1] == (
+        "task_status", "completed", {"outcomes": {"1": "meal_not_eaten", "2": "recorded"}})
+    assert h.app.dose(1)["intake_stats"] == "pending"
+
+
+def test_after_meal_is_read_in_exactly_one_place_in_the_robot_app():
+    root = Path(session_module.__file__).resolve().parents[1]
+    reads = []
+    for path in root.rglob("*.py"):
+        if "tests" in path.relative_to(root).parts or path.name.startswith("test_"):
+            continue
+        for node in ast.walk(ast.parse(path.read_bytes(), filename=str(path))):
+            key = None
+            if isinstance(node, ast.Subscript) and isinstance(node.ctx, ast.Load):
+                key = node.slice
+            elif (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                  and node.func.attr == "get" and node.args):
+                key = node.args[0]
+            if isinstance(key, ast.Constant) and key.value == "after_meal":
+                reads.append((str(path.relative_to(root)), node.lineno))
+    assert len(reads) == 1, reads

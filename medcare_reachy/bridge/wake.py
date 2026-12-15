@@ -14,8 +14,8 @@ chunk (16 kHz mono) to the idle ear (WakeEar), which runs on a thread of its own
   SPOT_TAIL_SECONDS after its end, so it costs CPU only while someone speaks (a TV keeps it busy). Without the voice
   detector the spotter decodes everything;
 - the utterance: on a hit, the audio from at least PRE_HIT_SECONDS before it (back to SPEECH_LEAD_SECONDS before the
-  speech's start, at most PRE_HIT_MAX_SECONDS) until the voice detector's end of the speech or POST_HIT_SECONDS after
-  the hit, whichever comes first, as PCM16 (MIN_UPLOAD_SECONDS to MAX_UPLOAD_SECONDS), goes to WakeCall.
+  turn's start, at most PRE_HIT_MAX_SECONDS) until END_PAUSE_SECONDS without detected speech, capped at
+  MAX_UPLOAD_SECONDS from the capture start, goes to WakeCall as PCM16. Ungated: POST_HIT_SECONDS after the hit.
 
 Nothing leaves the robot before a hit: WakeCall posts that one utterance to the home server's POST /api/device/wake
 (never /api/device/stt, which goes to OpenAI), with retries under the same request id; the server confirms the name
@@ -46,6 +46,9 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
+
+from medcare_reachy.bridge import audio_format
+from medcare_reachy.bridge.background_tasks import track_task
 
 log = logging.getLogger(__name__)
 
@@ -81,20 +84,22 @@ MODEL_SHA256 = {
 }
 MIN_SHERPA_ONNX = (1, 12)         # pyproject's floor: 0.18.4's listener needs the voice detector's flush()
 
-# The utterance (MedAiCarePlus wake.MIN_SECONDS / MAX_SECONDS: 9,600 to 256,000 bytes of PCM16, an even count)
+# The utterance (MedAiCarePlus wake.MIN_SECONDS / MAX_SECONDS: 9,600 to 480,000 bytes of PCM16, an even count)
 PRE_HIT_SECONDS = 1.0             # at least this much audio before the hit ...
 SPEECH_LEAD_SECONDS = 0.3         # ... and back to this long before the voice detector's start of the speech,
-PRE_HIT_MAX_SECONDS = 3.0         # ... but never more than this before the hit
-POST_HIT_SECONDS = 1.5            # after the hit until the speech ends, at most this long
+PRE_HIT_MAX_SECONDS = 6.0         # ... but never more than this before the hit
+POST_HIT_SECONDS = 1.5            # ungated only: no voice detector to tell when the turn ends
+END_PAUSE_SECONDS = 1.5           # decided locally: the ear must keep the turn before contacting the server
 MIN_UPLOAD_SECONDS = 0.3
-MAX_UPLOAD_SECONDS = 8.0
+MAX_UPLOAD_SECONDS = 15.0
 MIN_UPLOAD_BYTES = int(MIN_UPLOAD_SECONDS * RATE) * 2
 MAX_UPLOAD_BYTES = int(MAX_UPLOAD_SECONDS * RATE) * 2
-RING_SECONDS = 6.0                # the audio kept for the utterance and the spotter's lead (PRE_HIT_MAX + POST_HIT + 1.5)
 # The gate: the spotter decodes from SPOT_LEAD_SECONDS before the voice detector's start of the speech (it says so
 # only after voice.MIN_SPEECH_SECONDS of it) to SPOT_TAIL_SECONDS after its end (itself voice.MIN_SILENCE_SECONDS after
 # the last sound): the spotter reports a keyword only on the frames after it.
 SPOT_LEAD_SECONDS = 0.5
+# Keep the pre-hit history, a full capture and the spotter lead while decoding catches up.
+RING_SECONDS = PRE_HIT_MAX_SECONDS + MAX_UPLOAD_SECONDS + SPOT_LEAD_SECONDS
 SPOT_TAIL_SECONDS = 0.5
 SPOT_PIECE_SAMPLES = 1600         # the spotter is fed at most 0.1 s at a time: a hit's place is known to 0.1 s
 VAD_WINDOW = 512                  # silero's window at 16 kHz (voice.VAD_WINDOW)
@@ -212,18 +217,17 @@ def load_spotter(folder: Path = KWS_DIR, *, importer=_import_sherpa, digest=file
 
 
 def to_pcm16(samples) -> bytes:
-    """Float samples in [-1, 1] as PCM16 little-endian bytes (voice.to_pcm16's rule)."""
-    clipped = np.clip(np.asarray(samples, dtype=np.float32), -1.0, 1.0)
-    return np.round(clipped * 32767).astype("<i2").tobytes()
+    """Float samples in [-1, 1] as PCM16 little-endian bytes (audio_format.to_pcm16's rule)."""
+    return audio_format.to_pcm16(samples)
 
 
 def bounded(pcm: bytes) -> bytes:
-    """The upload within the server's bounds: padded with silence at its end to MIN_UPLOAD_BYTES, cut to the last
+    """The upload within the server's bounds: padded with silence at its end to MIN_UPLOAD_BYTES, cut to the first
     MAX_UPLOAD_BYTES, always an even number of bytes."""
     pcm = bytes(pcm[:len(pcm) - len(pcm) % 2])
     if len(pcm) < MIN_UPLOAD_BYTES:
         pcm += bytes(MIN_UPLOAD_BYTES - len(pcm))
-    return pcm[-MAX_UPLOAD_BYTES:] if len(pcm) > MAX_UPLOAD_BYTES else pcm
+    return pcm[:MAX_UPLOAD_BYTES]
 
 
 @dataclass
@@ -233,6 +237,9 @@ class Utterance:
     label: str
     hit_ms: int
     seconds: float
+
+
+TOUCH = Utterance(b"", "touch", 0, 0.0)   # a pat on the head instead of the name: no audio (WakeCall.touched)
 
 
 class Ring:
@@ -426,6 +433,9 @@ class WakeEar:
         self._vad_end = 0                # index after the last sample the voice detector got
         self._speech = False             # the voice detector hears speech
         self._speech_start: int | None = None   # where the current (or last) speech began
+        self._turn_start: int | None = None     # short detector pauses do not start a new turn
+        self._speech_end: int | None = None     # end of the last window with detected speech
+        self._turn_end: int | None = None       # fixed once END_PAUSE_SECONDS has elapsed
         self._capture: dict | None = None       # the utterance being taken after a hit
         if self._vad is not None:
             try:
@@ -481,9 +491,20 @@ class WakeEar:
             vad.accept_waveform(data[index:index + VAD_WINDOW])
             self._vad_end += VAD_WINDOW
             speech = bool(vad.is_speech_detected())
+            if self._speech_end is not None and self._turn_end is None and not self._speech:
+                end = self._speech_end + int(END_PAUSE_SECONDS * RATE)
+                if (self._vad_end - VAD_WINDOW if speech else self._vad_end) >= end:
+                    self._turn_end = end
+                    if self._capture is not None:
+                        self._capture["end_by"] = min(self._capture["end_by"], end)
             if speech and not self._speech:
                 began = True
                 self._speech_start = self._vad_end - int(VAD_MIN_SPEECH_SECONDS * RATE)
+                if self._turn_start is None or self._turn_end is not None:
+                    self._turn_start = self._speech_start
+                    self._turn_end = None
+            if speech:
+                self._speech_end = self._vad_end
             self._speech = speech
             while not vad.empty():   # its segments are not needed: dropped, or they would pile up
                 vad.pop()
@@ -513,20 +534,23 @@ class WakeEar:
             log.debug("[WAKE] a hit while an answer is awaited or just came: ignored")
             return
         first = index - int(PRE_HIT_SECONDS * RATE)
-        if self._speech_start is not None:
-            first = min(first, self._speech_start - int(SPEECH_LEAD_SECONDS * RATE))
+        if self._turn_start is not None:
+            first = min(first, self._turn_start - int(SPEECH_LEAD_SECONDS * RATE))
         first = max(first, index - int(PRE_HIT_MAX_SECONDS * RATE), self._ring.start)
         self.hits += 1
-        self._capture = {"label": word, "hit": index, "start": first,
-                         "end_by": index + int(POST_HIT_SECONDS * RATE)}
+        end = first + int(MAX_UPLOAD_SECONDS * RATE)
+        if not self.gated:
+            end = min(end, index + int(POST_HIT_SECONDS * RATE))
+        elif self._turn_end is not None:
+            end = min(end, self._turn_end)
+        self._capture = {"label": word, "hit": index, "start": first, "end_by": end}
 
     def _finish_capture(self) -> None:
         capture = self._capture
         if capture is None:
             return
         end = self._ring.end
-        speech_over = self.gated and self._vad is not None and not self._speech and end > capture["hit"]
-        if end < capture["end_by"] and not speech_over:
+        if end < capture["end_by"]:
             return
         end = min(end, capture["end_by"])
         self._capture = None
@@ -841,6 +865,15 @@ class WakeCall:
         except RuntimeError:   # the loop closed meanwhile (a restart)
             self.posting = False
 
+    def touched(self) -> bool:
+        """A pat on the head while idle, from a body with touch sensors (the Kebbi host, D:/medcare-kebbi): the same
+        wake as the name, under the same consents, switches and limits, with no audio to check. From any thread.
+        False, and nothing is sent, while the wake call is not armed or a post is under way."""
+        if not self.armed or not self.hits_allowed():
+            return False
+        self.utterance(TOUCH)
+        return True
+
     def _start_post(self, utterance: Utterance) -> None:
         if not self.armed or (self.ear is not None and not self.ear.wants_audio()):
             # Disarmed (or its answer lapsed) while the ear finished the utterance: on this loop, as every disarm,
@@ -850,8 +883,7 @@ class WakeCall:
                      self.reason if not self.armed else "its heartbeat answer lapsed")
             return
         task = asyncio.ensure_future(self.post(utterance))
-        self._tasks.add(task)
-        task.add_done_callback(self._tasks.discard)
+        track_task(task, self._tasks)
 
     async def post(self, utterance: Utterance) -> str:
         """Post one utterance (retried with the same request id after a timeout, no connection or a 5xx, at most

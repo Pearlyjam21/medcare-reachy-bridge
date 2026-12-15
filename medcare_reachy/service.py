@@ -14,7 +14,7 @@ import time
 from pathlib import Path
 
 from medcare_reachy import models
-from medcare_reachy.settings_store import MAX_SPEAKER_LEAD, SettingsStore
+from medcare_reachy.settings_store import DEFAULT_SPEAKER_LEAD, MAX_SPEAKER_LEAD, SettingsStore
 
 log = logging.getLogger("medcare_reachy")
 
@@ -82,16 +82,17 @@ def chat_follower(robot, settings: dict):
         return None
     if not all(callable(getattr(robot, name, None)) for name in ("gaze_angles", "set_gaze", "release_gaze")):
         return None
-    from medcare_reachy.bridge.follow import ChatFollower
-    from medcare_reachy.bridge.gestures import GAZE_LIMITS, GAZE_MAX_SPEED_DEG
+    from medcare_reachy.bridge.follow import CHAT_GAZE_LIMITS, ChatFollower
+    from medcare_reachy.bridge.gestures import GAZE_MAX_SPEED_DEG
 
     start_from = None
     if not settings.get("checkin_gestures", True):
         if not callable(getattr(robot, "start_gaze", None)):
             return None
-        start_from = lambda: robot.start_gaze(max_speed=GAZE_MAX_SPEED_DEG, limits=GAZE_LIMITS)
+        start_from = lambda: robot.start_gaze(max_speed=GAZE_MAX_SPEED_DEG, limits=CHAT_GAZE_LIMITS)
     return ChatFollower(robot.gaze_angles, robot.set_gaze, robot.release_gaze,
-                        moving=getattr(robot, "gaze_moving", lambda: False), start_from=start_from)
+                        moving=getattr(robot, "gaze_moving", lambda: False), limits=CHAT_GAZE_LIMITS,
+                        start_from=start_from)
 
 
 def preload_moves(robot) -> threading.Thread:
@@ -131,9 +132,11 @@ async def wake_ear(voice, load=None, kws_dir: Path | None = None):
 
 
 async def default_bridge(reachy_mini, settings: dict, models_dir: Path, on_runner,
-                         store: SettingsStore | None = None, control_key: str | None = None) -> None:
+                         store: SettingsStore | None = None, control_key: str | None = None, attach=None) -> None:
     """`store`: the settings file the microphone switch keeps its volume to restore in (in memory only without).
-    `control_key`: the key POST /api/microphone takes (BridgeService.control_key), sent with every heartbeat."""
+    `control_key`: the key POST /api/microphone takes (BridgeService.control_key), sent with every heartbeat.
+    `attach`: makes the robot (media.Robot) from `reachy_mini`; None: ReachyRobot.attach. Another body runs this same
+    flow through it (the Kebbi host, D:/medcare-kebbi)."""
     # Deferred so the settings page works even if a dependency is still installing or broken.
     from medcare_reachy.bridge import dns_cache
     from medcare_reachy.bridge.app_client import AppClient
@@ -179,14 +182,14 @@ async def default_bridge(reachy_mini, settings: dict, models_dir: Path, on_runne
         log.info("[STARTUP] emotion: face only, on the robot (the Sense emotion setting is off)")
     else:
         log.info("[STARTUP] emotion: off (the Sense emotion setting is off); the server scores the streamed frames")
-    robot = ReachyRobot.attach(reachy_mini)
+    robot = (attach or ReachyRobot.attach)(reachy_mini)
     log.info("[STARTUP] robot: connection handed over by the app runtime; media %s",
              "released by the SDK: camera, speaker and microphone are off until the daemon gives them back"
              if robot.media_released() else "held: camera, speaker and microphone")
     preload_moves(robot)   # off the chat: "[MOVES] library emotion ..." once read
     # The settings page saves 0 to MAX_SPEAKER_LEAD; a settings file edited by hand never puts more than that into the
     # SDK's playback queues (1 s each)
-    speaker_lead = min(max(float(settings.get("speaker_lead_seconds", 0.3)), 0.0), MAX_SPEAKER_LEAD)
+    speaker_lead = min(max(float(settings.get("speaker_lead_seconds", DEFAULT_SPEAKER_LEAD)), 0.0), MAX_SPEAKER_LEAD)
     log.info("[STARTUP] live voice: speaker lead %d ms%s", round(speaker_lead * 1000),
              " (just in time, as before 0.18.8)" if not speaker_lead else "")
     # 小慈 speaks only in the live voice (0.18.0, the user's request of 15 Nov 2026): no Matcha synthesis and no
@@ -400,12 +403,14 @@ class BridgeService:
             runner = self._runner
         if runner is None or runner.robot is None:
             raise ServiceBusy("the bridge is not running")
-        if runner.slot is not None:
-            raise ServiceBusy("a reminder or a chat is running; try again when the robot is idle")
-        if affect not in (None, "", "concern", "joy"):
-            raise ServiceBusy(f"unknown affect {affect!r}: concern, joy or null")
+        from medcare_reachy.bridge.gestures import AFFECTS
+
+        if affect not in (None, "", *AFFECTS):
+            raise ServiceBusy(f"unknown affect {affect!r}: " + ", ".join(AFFECTS) + " or null")
         hold = max(1.0, min(20.0, float(seconds)))
         robot = runner.robot
+        if not runner.hold_motion("express"):
+            raise ServiceBusy("robot motion or task polling is busy; try again when the robot is idle")
 
         def show() -> None:
             log.info("[EXPRESS] test: affect=%s move=%s for %.0f s", affect or "-", move or "-", hold)
@@ -426,8 +431,14 @@ class BridgeService:
                 robot.sleep()
             except Exception:
                 log.exception("[EXPRESS] test failed")
+            finally:
+                runner.release_motion()
 
-        threading.Thread(target=show, name="medcare-express-test", daemon=True).start()
+        try:
+            threading.Thread(target=show, name="medcare-express-test", daemon=True).start()
+        except BaseException:
+            runner.release_motion()
+            raise
         return {"status": "started", "affect": affect or None, "move": move, "seconds": hold}
 
     # ── the Reachy card's microphone button (web.py POST /api/microphone, quick fix 9) ──

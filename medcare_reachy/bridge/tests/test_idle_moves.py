@@ -356,6 +356,7 @@ def test_reachy_starting_to_speak_fades_an_idle_movement_under_way(quick, monkey
         robot._gestures.halt()
 
 
+@pytest.mark.usefixtures("motor_fault_check_on")
 def test_after_a_motor_error_idle_movements_stop_until_the_next_successful_wake(quick, caplog):
     caplog.set_level(logging.INFO)
     mini = StatusMini()
@@ -385,6 +386,7 @@ def test_after_a_motor_error_idle_movements_stop_until_the_next_successful_wake(
     assert wait_for(lambda: not robot._gestures.moving)
 
 
+@pytest.mark.usefixtures("motor_fault_check_on")
 def test_a_failing_target_during_an_idle_movement_ends_it_and_nothing_retries(quick, monkeypatch, caplog):
     monkeypatch.setitem(gestures.IDLE_SECONDS, "breath", 3.0)
     mini = StatusMini()
@@ -403,6 +405,7 @@ def test_a_failing_target_during_an_idle_movement_ends_it_and_nothing_retries(qu
     assert len(mini.log) == calls and scheduler.played == []                       # no motion by itself
 
 
+@pytest.mark.usefixtures("motor_fault_check_on")
 def test_a_backend_error_in_the_daemons_status_stops_idle_movements(quick, monkeypatch, caplog):
     monkeypatch.setattr(gestures, "READY_CHECK_SECONDS", 0.02)
     monkeypatch.setitem(gestures.IDLE_SECONDS, "breath", 3.0)
@@ -422,6 +425,23 @@ def test_a_backend_error_in_the_daemons_status_stops_idle_movements(quick, monke
     count = len(mini.targets())
     time.sleep(0.1)
     assert len(mini.targets()) == count and robot.idle_move("breath") is False
+
+
+def test_without_the_motor_fault_check_a_backend_error_never_stops_idle_movements(quick, monkeypatch, caplog):
+    """8 Dec 2026 (media.MOTOR_FAULT_CHECK off; the test above keeps the check itself): the daemon's backend error is
+    logged once and idle movements start and go on."""
+    monkeypatch.setattr(gestures, "READY_CHECK_SECONDS", 0.02)
+    monkeypatch.setitem(gestures.IDLE_SECONDS, "breath", 3.0)
+    mini = StatusMini()
+    robot = awake(mini)
+    mini.backend_error = MOTOR_ERROR
+    assert robot.idle_move("breath") is True
+    assert wait_for(lambda: len(mini.targets()) >= 3)
+    count = len(mini.targets())
+    time.sleep(0.1)                                                                # several of the stream's checks
+    assert robot._gestures.moving and len(mini.targets()) > count
+    assert caplog.text.count("the motor fault check is off") == 1
+    robot._gestures.halt()
 
 
 def test_the_video_file_robot_logs_idle_movements():

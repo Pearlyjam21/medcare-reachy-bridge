@@ -9,11 +9,14 @@ from urllib.parse import urlparse
 from medcare_reachy.bridge.config import LANGUAGES
 from medcare_reachy.bridge.multimodal.governor import MODES as EMOTION_COMPUTE_MODES
 
+# Local playback timing belongs to the robot: it feeds the SDK player through bridge stalls.
+DEFAULT_SPEAKER_LEAD = 0.3
+
 DEFAULT_PATH = Path.home() / ".medcare_reachy" / "settings.json"
 DEFAULTS = {"app_url": "", "device_token": "", "language": "zh-TW", "capture_fps": 15.0, "vision_on_server": True,
             "checkin_ack": True, "checkin_gestures": True, "multimodal_emotion": True,
             "emotion_compute": "auto", "follow_face": True, "follow_face_chat": True, "idle_moves": True, "speech_wobble": True,
-            "speaker_lead_seconds": 0.3, "mic_restore_volume": None}
+            "speaker_lead_seconds": DEFAULT_SPEAKER_LEAD, "mic_restore_volume": None}
 # The server records doses automatically only at >= 12 fps. Computing landmarks on the robot reaches ~3 fps, so by
 # default the robot only streams frames and the server computes them (vision_on_server).
 MAX_FPS = 15.0
@@ -31,8 +34,8 @@ MAX_FPS = 15.0
 SWITCHES = ("vision_on_server", "checkin_ack", "checkin_gestures", "multimodal_emotion", "follow_face",
             "follow_face_chat", "idle_moves", "speech_wobble")
 # speaker_lead_seconds (robot app 0.18.8): in a live chat, how far ahead of the moment it is heard Reachy's voice goes
-# into the SDK's player, so a stall of the bridge never cuts it (bridge/live.py SPEAKER_LEAD_SECONDS, whose default
-# and limit these are; a test keeps them equal). 0 is the just-in-time speaker of 0.18.7, for an A/B by ear.
+# into the SDK's player, so a stall of the bridge never cuts it. bridge/live.py imports this default and limit.
+# 0 is the just-in-time speaker of 0.18.7, for an A/B by ear.
 MAX_SPEAKER_LEAD = 0.5
 # mic_restore_volume: the microphone volume (1-100) to restore once the Reachy card's microphone switch is on again,
 # kept while this app has the microphone muted (bridge/microphone.py, quick fix 8), else None. Never on the form.

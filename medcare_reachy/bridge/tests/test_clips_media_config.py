@@ -237,11 +237,12 @@ class _FakeMini:
         self.targets.append(kwargs)
 
 
-def test_attached_robot_uses_the_given_connection_and_never_closes_it():
+def test_attached_robot_uses_the_given_connection_and_never_closes_it(monkeypatch):
     from medcare_reachy.bridge.media import ReachyRobot
 
     mini = _FakeMini()
     robot = ReachyRobot.attach(mini)
+    monkeypatch.setattr(robot, "media_status", lambda: {})
     assert robot.is_reachable()          # no reconnect attempt: the app owns the connection
     robot.hold_head()
     assert mini.targets and "head" in mini.targets[0]

@@ -68,6 +68,9 @@ class FakeLiveChat:
         if self.stopped is not None:
             self.stopped.set()
 
+    def reply_quiet(self, seconds):
+        return True
+
     async def run(self, task_id, language):
         self.runs.append((task_id, language))
         self.stopped = asyncio.Event()
@@ -192,7 +195,7 @@ def test_a_fallback_after_the_chat_started_goes_on_in_the_same_conversation():
 def test_todays_chat_after_a_long_live_chat_counts_from_the_fallback(monkeypatch):
     """There is no time limit any more (0.9.0); a silence limit, when one is set, counts from the fallback."""
     monkeypatch.setattr(session_module, "CHECKIN_SILENCE", 25.0)
-    chat = FakeLiveChat(LiveOutcome("fallback", "live_closed", "c7"))
+    chat = FakeLiveChat(LiveOutcome("fallback", "live_ended", "c7"))
     h = checkin_live(chat)
     h.app.turn_ids = 10
 
@@ -355,7 +358,7 @@ def test_a_hand_to_mouth_moment_during_reachys_closing_line_is_no_news_for_famil
     assert not h.app.named("extra_event") and h.slot.result == "completed"
 
 
-def test_a_live_chat_whose_voice_detector_stops_goes_on_as_todays_chat(caplog):
+def test_a_live_chat_whose_voice_detector_stops_goes_on_as_todays_chat(caplog, one_live_chat_only):
     """Without speech signals GPT-Live could never start again (LiveChat._listen drops a failed voice detector)."""
     chat = FakeLiveChat(block=True)
     h = checkin_live(chat)

@@ -170,6 +170,7 @@ def test_facade_handoff_preserves_full_measured_first_pose_and_the_next_goto_run
 
 
 @pytest.mark.parametrize('trouble', ['fault', 'disabled', 'unknown', 'backend', 'sag_latch', 'dancing', 'far', 'measure'])
+@pytest.mark.usefixtures("motor_fault_check_on")
 def test_measured_takeover_refuses_unsafe_pose_without_any_target(trouble):
     mini = GazeMini()
     robot = awake(mini)

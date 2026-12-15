@@ -16,17 +16,32 @@ from typing import Protocol
 import httpx
 import numpy as np
 
-from medcare_reachy.bridge import moves
+from medcare_reachy.bridge import audio_format, moves
 from medcare_reachy.bridge.gestures import RECENTER_SECONDS, Gestures, Pose
 
 log = logging.getLogger(__name__)
 
 FRAME_WIDTH, FRAME_HEIGHT = 640, 480
 SCAN_YAWS_DEG = (0, 25, 40, 25, 0, -25, -40, -25)   # gentle sweep while searching
-# 30 Nov 2026 (0.18.26): a gentle stepped sweep for the whole medicine search, starting at the seat; each 20° step
-# moves in MEDICINE_SCAN_MOVE_SECONDS (the old 80° pans took about 2 s, 4x faster) and then holds still.
+# A stepped sweep for the whole medicine search, starting at the seat (0.18.26). Its pace follows the search time set
+# on the dashboard (14 Dec 2026): medicine_sweep is the only place that decides it. After each 20° step the head stays
+# still MEDICINE_SCAN_HOLD_SECONDS, whatever the pace, so that a face can be recognised: the server checks faces every
+# 0.5 s and 90 % of its answers came within 0.73 s (robot log, 14 Dec 2026).
 MEDICINE_SCAN_YAWS_DEG = (0, 20, 40, 20, 0, -20, -40, -20)
-MEDICINE_SCAN_MOVE_SECONDS = 2.0
+MEDICINE_SCAN_NARROW_YAWS_DEG = (0, 20, 0, -20)   # a search too short for the whole sweep still sees both sides
+MEDICINE_SCAN_HOLD_SECONDS = 1.2
+MEDICINE_SCAN_MOVE_SECONDS = (0.8, 2.0)   # a 20° step: the fastest (25°/s on average) and the gentlest
+MEDICINE_SCAN_STEPS = 12                  # the steps to fit in one search: one and a half whole sweeps
+
+
+def medicine_sweep(search_seconds: float) -> tuple[tuple[int, ...], float]:
+    """The medicine search's sweep for this much search time: (yaws, seconds one step moves)."""
+    fastest, gentlest = MEDICINE_SCAN_MOVE_SECONDS
+    move = min(gentlest, max(fastest, search_seconds / MEDICINE_SCAN_STEPS - MEDICINE_SCAN_HOLD_SECONDS))
+    whole = len(MEDICINE_SCAN_YAWS_DEG) * (move + MEDICINE_SCAN_HOLD_SECONDS) <= search_seconds
+    return (MEDICINE_SCAN_YAWS_DEG if whole else MEDICINE_SCAN_NARROW_YAWS_DEG), move
+
+
 NEUTRAL_ANTENNAS = (-0.1745, 0.1745)   # rad, [right, left]: reachy_mini's INIT_ANTENNAS_JOINT_POSITIONS (~10° off)
 # Where a gesture starts from, by how far the measured pose is from the neutral pose (`_start_pose`, which logs
 # each measurement as "gesture from the pose measured ... off neutral"):
@@ -79,7 +94,14 @@ GOTO_MAX_DEG_PER_S = 40.0
 # turn; a family call's look), and none at all after a motor fault until the robot wakes again.
 IDLE_AFTER_SOUND_SECONDS = 3.0
 IDLE_AFTER_MOVE_SECONDS = 5.0
-LIVE_SOUND_LEVEL = 120 / 32768
+ONSET_LEVEL = 120   # PCM16 peak above this makes sound (TCU session.py:561); needed locally for each block
+LIVE_SOUND_LEVEL = ONSET_LEVEL / 32768
+# Whether a motor error stops 小慈's motion until her next wake (_note_fault, _daemon_fault). The user turned it off on
+# 8 Dec 2026 ("you turn off the motor fault checker its okay"): on 7 Dec it stopped her at her own movements and then
+# refused the sleep move, so she stayed standing after goodbye, and at the 9 Dec demo people may pull her antennas.
+# False: a motor error is logged (one WARNING per kind until the next wake) and nothing is refused; a motion call that
+# fails still raises to its caller, and the gesture stream still ends on a failed target. True brings the check back.
+MOTOR_FAULT_CHECK = False
 
 
 class Robot(Protocol):
@@ -90,7 +112,7 @@ class Robot(Protocol):
     def stop_clip(self) -> None: ...
     def set_head(self, pose: np.ndarray) -> None: ...
     def hold_head(self) -> None: ...
-    def look_around(self, step: int, short: bool = False) -> None: ...
+    def look_around(self, step: int, search_seconds: float | None = None) -> None: ...
     def wake(self) -> None: ...
     def sleep(self) -> None: ...
     def is_reachable(self) -> bool: ...
@@ -121,13 +143,21 @@ class Robot(Protocol):
     def gaze_moving(self) -> bool: ...   # the gaze is still on its way
 
 
+def camera_crop_box(width: int, height: int) -> tuple[int, int]:
+    """Left offset and width of the camera's 4:3 centre (full width for narrow frames).
+
+    Needed locally so frame encoding and face-following use the same camera pixels.
+    """
+    crop_width = min(width, int(height * 4 / 3))
+    return (width - crop_width) // 2, crop_width
+
+
 def crop_4_3(frame: np.ndarray) -> np.ndarray:
     """Centre-crop a wide frame to 4:3 and resize to 640x480 (spec 00 §6 M2)."""
     height, width = frame.shape[:2]
-    target_width = int(height * 4 / 3)
-    if width > target_width:
-        x = (width - target_width) // 2
-        frame = frame[:, x:x + target_width]
+    x, crop_width = camera_crop_box(width, height)
+    if width > crop_width:
+        frame = frame[:, x:x + crop_width]
     if frame.shape[1] != FRAME_WIDTH or frame.shape[0] != FRAME_HEIGHT:
         from PIL import Image   # Pillow, not OpenCV: nothing on the robot needs OpenCV
 
@@ -153,14 +183,8 @@ def head_pose(yaw_deg: float = 0.0, pitch_deg: float = 0.0, roll_deg: float = 0.
 
 def read_wav(path: Path) -> tuple[np.ndarray, int]:
     """16-bit PCM WAV -> mono float32 in [-1, 1], sample rate."""
-    with wave.open(str(path), "rb") as wav:
-        if wav.getsampwidth() != 2:
-            raise ValueError(f"{path}: only 16-bit PCM clips are supported")
-        rate, channels = wav.getframerate(), wav.getnchannels()
-        data = np.frombuffer(wav.readframes(wav.getnframes()), dtype="<i2").astype(np.float32) / 32768.0
-    if channels > 1:
-        data = data.reshape(-1, channels).mean(axis=1)
-    return data, rate
+    with open(str(path), "rb") as source:
+        return audio_format.decode_wav(source, error_message=f"{path}: only 16-bit PCM clips are supported")
 
 
 def thinking_move():
@@ -199,6 +223,7 @@ class ReachyRobot:
     def __init__(self, host: str):
         self.host = host
         self._mini = None
+        self._daemon_status_failed = False  # media_status(): one log per outage and recovery
         self._owned = True              # False when a Reachy Mini app runtime owns the connection
         daemon_host = "127.0.0.1" if host == "localhost" else host
         self.daemon_url = f"http://{daemon_host}:{DAEMON_PORT}"   # the robot's own daemon (also bridge/microphone.py)
@@ -232,6 +257,7 @@ class ReachyRobot:
         # following, the chat's gaze and a recorded move, until the next successful wake(): one WARNING per
         # fault for those refusals (the fault's own WARNING comes first)
         self._refusal_logged: str | None = None
+        self._ignored_logged: set[str] = set()   # without MOTOR_FAULT_CHECK: the kinds of motor error logged since wake
         # _daemon_fault(): the daemon's count of motor communication errors in its last stats period
         # (backend_status.control_loop_stats["nb_error"], reachy_mini 1.8.3 daemon/backend/robot/backend.py), as last
         # read; None until read (the first read after attach() or wake() sets it)
@@ -278,7 +304,7 @@ class ReachyRobot:
             except Exception as exc:   # SDK raises assorted connection errors
                 log.warning("robot unreachable: %r", exc)
                 return False
-        return True
+        return self._mini is not None and self.media_status() is not None
 
     def get_frame(self) -> np.ndarray | None:
         frame = self.get_camera_frame()
@@ -462,10 +488,17 @@ class ReachyRobot:
             response = httpx.get(self._media_status_url, timeout=MEDIA_STATUS_TIMEOUT)
             response.raise_for_status()
             status = response.json()
-        except Exception as exc:   # the daemon busy or gone, or not JSON: the status is only logged
-            log.warning("daemon media status unavailable: %r", exc)
+            if not isinstance(status, dict):
+                raise ValueError("daemon media status is not an object")
+        except Exception as exc:   # the daemon busy or gone, or not a usable status
+            if not self._daemon_status_failed:
+                log.warning("daemon media status unavailable: %r", exc)
+            self._daemon_status_failed = True
             return None
-        return status if isinstance(status, dict) else None
+        if self._daemon_status_failed:
+            log.info("daemon media status available again")
+        self._daemon_status_failed = False
+        return status
 
     def reopen_camera(self) -> str:
         """Get the camera feed back after it stalled (the camera watchdog's recovery, spec 2026-10-11 A2).
@@ -675,7 +708,12 @@ class ReachyRobot:
         hold_head places it, and that is refused until wake()), and the gaze asked for is dropped: no speaking,
         thinking, posture or reaction target follows the fault either. Nothing retries a motion because of it. May be
         called from the gesture stream's own thread (a failed target, its fault or sag check): halt() then does not
-        wait for itself."""
+        wait for itself. Without MOTOR_FAULT_CHECK only logged (once per kind until the next wake), nothing latched."""
+        if not MOTOR_FAULT_CHECK:
+            if what not in self._ignored_logged:
+                self._ignored_logged.add(what)
+                log.warning("motor error (the motor fault check is off, nothing is stopped): %s (%r)", what, error)
+            return
         with self._fault_lock:
             if self._motion_fault is not None:
                 return
@@ -718,7 +756,7 @@ class ReachyRobot:
         second), or, from 0.18.5, more motor communication errors than when it was last read (_loop_errors: the count
         rising since the last wake; a new stats period's lower count becomes the new reference); either is a motor
         fault (_note_fault). No status, or no such field, is no fault here: idle_move and the gaze ask for the motors
-        known to be on anyway."""
+        known to be on anyway. Without MOTOR_FAULT_CHECK both are only logged (_note_fault) and never a fault."""
         try:
             status = self._mini.client.get_status(wait=False).backend_status
         except Exception:
@@ -726,14 +764,15 @@ class ReachyRobot:
         error = getattr(status, "error", None)
         if error:
             self._note_fault("the daemon reports a backend error", error)
-            return True
+            return MOTOR_FAULT_CHECK
         errors, seen = self._loop_errors(status), self._loop_errors_seen
         if errors is None:
             return False
         if seen is not None and errors > seen:
             self._note_fault("the daemon counts motor communication errors",
                              f"control_loop_stats nb_error {seen} -> {errors}")
-            return True
+            if MOTOR_FAULT_CHECK:
+                return True
         self._loop_errors_seen = errors
         return False
 
@@ -881,11 +920,13 @@ class ReachyRobot:
         if self.set_head(head_pose(), duration=0.8):
             self._gestures.placed()   # the goto has ended in the neutral pose: gestures may start from it
 
-    def look_around(self, step: int, short: bool = False) -> None:
-        yaws = MEDICINE_SCAN_YAWS_DEG if short else SCAN_YAWS_DEG
+    def look_around(self, step: int, search_seconds: float | None = None) -> None:
+        """One step of the search: a medicine visit's, paced by its `search_seconds`, else a check-in's."""
+        medicine = search_seconds is not None
+        yaws, move = medicine_sweep(search_seconds) if medicine else (SCAN_YAWS_DEG, 1.5)
         target = yaws[step % len(yaws)]
-        moved = self.set_head(head_pose(target, pitch_deg=-5), duration=MEDICINE_SCAN_MOVE_SECONDS if short else 1.5)
-        if short:
+        moved = self.set_head(head_pose(target, pitch_deg=-5), duration=move)
+        if medicine:
             if not moved:
                 log.warning("medicine head scan %d: target %.1f degrees refused", step, target)
             elif getattr(self, "_mini", None) is not None:
@@ -906,8 +947,7 @@ class ReachyRobot:
         it: it asserts 0 < u < width)."""
         camera = getattr(media, "camera", None)
         width, height = (getattr(camera, "resolution", None) or (1280, 720))[:2]
-        crop_width = min(width, int(height * 4 / 3))
-        x0 = (width - crop_width) // 2
+        x0, crop_width = camera_crop_box(width, height)
         px = int(round(x0 + min(1.0, max(0.0, u)) * crop_width))
         py = int(round(min(1.0, max(0.0, v)) * height))
         return min(width - 1, max(1, px)), min(height - 1, max(1, py))
@@ -1189,6 +1229,7 @@ class ReachyRobot:
         with self._fault_lock:
             fault, self._motion_fault = self._motion_fault, None
         self._refusal_logged = None
+        self._ignored_logged.clear()
         try:   # the daemon's error count now is the reference: only a count rising from here is a fault
             self._loop_errors_seen = self._loop_errors(self._mini.client.get_status(wait=False).backend_status)
         except Exception:
@@ -1311,7 +1352,7 @@ class VideoFileRobot:
     def hold_head(self) -> None:
         self.actions.append(("hold_head",))
 
-    def look_around(self, step: int, short: bool = False) -> None:
+    def look_around(self, step: int, search_seconds: float | None = None) -> None:
         self.actions.append(("look_around", step))
 
     # The chat's face following (0.18.5): a video file has no calibrated camera, so gaze_angles maps the streamed frame

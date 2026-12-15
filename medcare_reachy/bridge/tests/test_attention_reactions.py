@@ -4,6 +4,9 @@ and `footing` (MedAiCarePlus services/attention.py) to a robot that announces th
 reaction on its own and holds or lifts the posture; the live chat obeys only with the check-in gestures switch on and
 never while Reachy speaks, and lifts the posture when the chat ends."""
 
+import ast
+from pathlib import Path
+
 import numpy as np
 import pytest
 
@@ -36,8 +39,28 @@ def test_the_bystander_posture_turns_toward_the_side_lowers_a_touch_and_relaxes_
                                                                   extras=(right,))._asdict().items())
 
 
-def test_live_and_gestures_name_the_same_reactions():
-    assert live.REACTIONS == gestures.PULSES and live.FEATURES == ("react", "footing")
+def test_gesture_vocabularies_have_one_owner():
+    assert live.REACTIONS is gestures.PULSES and live.FEATURES == ("react", "footing", live.FEATURE)
+    owner = Path(gestures.__file__).resolve()
+    root = owner.parents[1]
+    duplicates = []
+    for path in sorted(root.rglob("*.py")):
+        if path.resolve() == owner:
+            continue
+        tree = ast.parse(path.read_text(encoding="utf-8-sig"), filename=str(path))
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.Tuple, ast.List, ast.Set)):
+                elements = node.elts
+            elif isinstance(node, ast.Dict):
+                elements = node.keys
+            else:
+                continue
+            words = {item.value for item in elements
+                     if isinstance(item, ast.Constant) and isinstance(item.value, str)}
+            for name in ("PULSES", "AFFECTS"):
+                if set(getattr(gestures, name)) <= words:
+                    duplicates.append(f"{path.relative_to(root)}:{node.lineno}: {name}")
+    assert not duplicates, "Gesture vocabulary outside gestures.py: " + "; ".join(duplicates)
 
 
 def test_a_reaction_plays_on_its_own_and_the_stream_comes_back_to_rest():
@@ -79,7 +102,7 @@ def test_the_robot_announces_react_and_footing_in_its_start():
         task = chat.start()
         await chat.ready()
         start = next(m for m in chat.sent() if m["type"] == "start")
-        assert start["features"] == ["react", "footing"] and start["bridge_version"] == live.__version__
+        assert start["features"] == list(live.FEATURES) and start["bridge_version"] == live.__version__
         chat.socket.serve({"type": "end", "reason": "finished"})
         await task
     run(scenario)

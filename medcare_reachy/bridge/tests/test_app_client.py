@@ -558,3 +558,20 @@ def test_a_quick_refusal_never_skips_the_cloud(status):
             return [await client.stt(b"\x00\x00" * 3200, "zh-TW") for _ in range(2)]
 
     assert run(scenario()) == [None, "我吃完了"] and len(calls) == 2
+
+
+def test_watch_start_sends_watch_only_when_true():
+    bodies = []
+
+    def handler(request):
+        bodies.append(json.loads(request.content))
+        return httpx.Response(200, json={"conversation_id": "c1"})
+
+    async def scenario():
+        async with make_client(handler) as client:
+            await client.conversation_start("t1", "en", watch=True)
+            await client.conversation_start("t1", "en", watch=False)
+
+    run(scenario())
+    assert bodies == [{"task_id": "t1", "language": "en", "watch": True},
+                      {"task_id": "t1", "language": "en"}]

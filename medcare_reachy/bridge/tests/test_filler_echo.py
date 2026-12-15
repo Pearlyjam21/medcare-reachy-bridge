@@ -144,6 +144,7 @@ def test_no_phrase_while_the_patient_is_speaking_again(tmp_path):
     try:
         voice.set_active(True, mode="chat")
         hear(voice, mic, vad, clock, 100.0, 1)
+        assert wait_for(lambda: voice.heard_pause() is not None)
         voice.note_ack(0.34)
         clock[0] = 100.6
         assert take_when_ready(voice)[0] == "今天天气怎么样？"
@@ -155,6 +156,7 @@ def test_no_phrase_while_the_patient_is_speaking_again(tmp_path):
         assert said == []
         vad.speech, vad.emit = False, True
         hear(voice, mic, vad, clock, 102.0, 3)        # their next words: a turn of its own
+        assert wait_for(lambda: voice.heard_pause() is not None)
         voice.note_ack(0.34)
         handed_over_with_its_phrase(voice, clock, said, 102.4)
         assert said == [102.4 + THINK_AFTER_SECONDS]
@@ -168,6 +170,7 @@ def test_no_phrase_once_reachy_is_answering(tmp_path):
     try:
         voice.set_active(True, mode="chat")
         hear(voice, mic, vad, clock, 100.0, 1)
+        assert wait_for(lambda: voice.heard_pause() is not None)
         voice.note_ack(0.34)
         clock[0] = 100.6
         assert take_when_ready(voice)[0] == "你好"
@@ -225,6 +228,9 @@ def test_its_echo_goes_and_the_patient_s_next_words_stay(tmp_path):
     try:
         voice.set_active(True, mode="chat")
         hear(voice, mic, vad, clock, 100.0, 1)
+        # hear() sees the VAD pop before the listener records the pause.
+        # Acknowledge that pause before handing over and advancing the fake clock.
+        assert wait_for(lambda: voice.heard_pause() is not None)
         voice.note_ack(0.34)
         assert handed_over_with_its_phrase(voice, clock, said, 100.6)[0] == "今天天气怎么样？"
         hear(voice, mic, vad, clock, 101.6, 2)                  # the phrase heard back: nothing else
@@ -270,12 +276,14 @@ def test_a_failing_phrase_costs_nothing_but_a_log_line(tmp_path, caplog):
     try:
         voice.set_active(True, mode="chat")
         hear(voice, mic, vad, clock, 100.0, 1)
+        # The fake VAD pops its segment before the worker records the pause.
+        # Like the session, acknowledge only once that pause is observable.
+        assert wait_for(lambda: voice.heard_pause() is not None)
         voice.note_ack(0.34)
         assert take_when_ready(voice)[0] == "今天天气怎么样？"
         clock[0] += THINK_AFTER_SECONDS
         assert wait_for(lambda: said == ["tried"])
-        time.sleep(0.05)
-        assert "thinking phrase failed" in caplog.text
+        assert wait_for(lambda: "thinking phrase failed" in caplog.text)
     finally:
         voice.stop()
 

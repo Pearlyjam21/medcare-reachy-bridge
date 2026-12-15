@@ -26,28 +26,21 @@ import io
 import json
 import logging
 import time
-import wave
 
 import numpy as np
 
+from medcare_reachy.bridge import audio_format
 from medcare_reachy.bridge.live import (BLOCK_SAMPLES, BLOCK_SECONDS, FRAME_SAMPLES, LATE_RESET_SECONDS, ONSET_LEVEL,
                                         RATE, SAY, Player, connect_websocket, mic_pcm, to_pcm)
 from medcare_reachy.bridge.media import resample
+from medcare_reachy.bridge.speech_clip import SPEECH_CLIP_SECONDS, fetch_speech, is_speech_clip
 
 log = logging.getLogger(__name__)
-
-SPEECH_CLIP_SECONDS = 5.0        # a line's clip in the live voice: not said when it has not come by then
 
 
 def wav_pcm(data: bytes) -> np.ndarray:
     """A 16-bit PCM WAV (the server's sentence clip) as PCM16 mono at RATE; ValueError for anything else."""
-    with wave.open(io.BytesIO(data), "rb") as wav:
-        if wav.getsampwidth() != 2:
-            raise ValueError("only 16-bit PCM clips are supported")
-        rate, channels = wav.getframerate(), wav.getnchannels()
-        samples = np.frombuffer(wav.readframes(wav.getnframes()), dtype="<i2").astype(np.float32) / 32768.0
-    if channels > 1:
-        samples = samples.reshape(-1, channels).mean(axis=1)
+    samples, rate = audio_format.decode_wav(io.BytesIO(data))
     return to_pcm(resample(samples, int(rate), RATE))
 
 FEATURE = "family_call"          # announced in the heartbeat: the server queues calls only for such a robot
@@ -123,17 +116,23 @@ class CallSession:
         self._stop_reason: str | None = None
         self._stopping = asyncio.Event()
         self._saying = 0
+        self._announcement: asyncio.Task | None = None
         self._sound_at: float | None = None
         self._end_line = False
         self._status = task.get("status") or "leased"
 
     # ── the runner's side ───────────────────────────────────────────────────────────────────────────────────────
+    @property
+    def result(self) -> str | None:
+        """The runner consumes task status; the call-specific reason stays in outcome."""
+        return self._status if self.done else None
+
     def stop(self, reason: str, abort: bool = False) -> None:
         if self._stop_reason is None:
             self._stop_reason = reason
             self._stopping.set()
 
-    def medicine_due(self, handoff: bool = False) -> None:
+    def medicine_due(self, handoff: bool = False, *, due: bool = True) -> None:
         pass   # a dose falling due waits for the call: the family member is probably asking for it
 
     async def run(self) -> str:
@@ -211,6 +210,7 @@ class CallSession:
                 if outcome is not None:
                     return outcome
         finally:
+            await self._stop_announcement()
             for worker in workers:
                 worker.cancel()
             await asyncio.gather(*workers, return_exceptions=True)
@@ -224,7 +224,8 @@ class CallSession:
             return None
         kind = message.get("type") if isinstance(message, dict) else None
         if kind == "announce":
-            asyncio.create_task(self._ask(message.get("clip")))
+            await self._stop_announcement()
+            self._announcement = asyncio.create_task(self._ask(message.get("clip")))
         elif kind == "connect":
             self.connected_at = self.clock()
             log.info("family call %s: connected", self.task_id)
@@ -233,6 +234,7 @@ class CallSession:
                 self.steering.want(message.get("yaw"), message.get("pitch"))
         elif kind == "end":
             self._end_line = True
+            await self._stop_announcement()
             self.player.flush()
             self.connected_at = None
             line = message.get("speech_text")
@@ -242,6 +244,14 @@ class CallSession:
             reason = str(message.get("reason") or "ended")
             return reason if reason == "no_call" else "ended"
         return None
+
+    async def _stop_announcement(self) -> None:
+        """A delayed opening belongs to this call and cannot queue audio after its end."""
+        task = self._announcement
+        if task is not None:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            self._announcement = None
 
     async def _ask(self, clip) -> None:
         await self._say(clip)
@@ -289,11 +299,9 @@ class CallSession:
         self._saying += 1
         try:
             data = None
-            if isinstance(clip, dict) and clip.get("id") == "speech" and isinstance(clip.get("key"), str) \
-                    and clip["key"] and callable(getattr(self.app, "speech_clip", None)):
+            if is_speech_clip(clip, self.app):
                 try:
-                    data = await asyncio.wait_for(self.app.speech_clip(clip["key"], self.language),
-                                                  SPEECH_CLIP_SECONDS)
+                    data = await fetch_speech(self.app, clip, self.language, SPEECH_CLIP_SECONDS)
                 except Exception as error:   # asyncio.TimeoutError included; AppClient itself never raises
                     log.warning("family call %s: a line's clip did not come (%s)", self.task_id,
                                 type(error).__name__)

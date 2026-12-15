@@ -212,7 +212,8 @@ def test_the_runner_runs_a_call_for_a_family_call_task_and_announces_it():
     from medcare_reachy.bridge import runner
 
     assert call.FEATURE == "family_call"
-    source = runner.Runner.run_slot.__code__.co_names
+    assert "_session_motion" in runner.Runner.run_slot.__code__.co_names
+    source = runner.Runner._run_slot.__code__.co_names
     assert "run_call" in source
 
 

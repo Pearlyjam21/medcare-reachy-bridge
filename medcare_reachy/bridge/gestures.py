@@ -35,7 +35,8 @@ else wanted; no idle move plays meanwhile. Where a stream starts from (`start_fr
 shows, not the neutral pose. `halt()` keeps the gaze asked for; `placed()` (the head truly at the front after a goto)
 sets the gaze shown to the front and turns back to the one asked for, at the same pace. At every check
 (READY_CHECK_SECONDS) while the gaze is away from the front or moving, a motor fault (`fault()`), motors not known to be
-on (`motors_enabled()`: unknown counts as off here), or the head measured more than GAZE_SAG_DEG from where the stream
+on (`motors_enabled()`: unknown counts as off here), or, only with GAZE_SAG_CHECK (off since 7 Dec 2026), the head
+measured more than GAZE_SAG_DEG from where the stream
 sent it at GAZE_SAG_CHECKS checks in a row (`measure()`: a limp or held head) ends the stream at once, without a target
 more: the gaze is dropped and refused (`gaze_off`) until `allow_gaze()` (the robot's next successful wake). Nothing
 here ever moves the head back to the front after such a fault. A sag is reported on (`on_sag`): the robot facade
@@ -129,6 +130,12 @@ GAZE_ARRIVED_DEG = 1e-6      # this close to the gaze asked for, it is there
 # ~4.8° off the neutral pose with its motors on (16 Nov 2026), well inside it.
 GAZE_SAG_DEG = 8.0
 GAZE_SAG_CHECKS = 2
+# The user removed the sag check on 7 Dec 2026 ("is there anyway to turn off the safety it keeps tripping at its own
+# movements"): with check-in gestures back on it tripped in every chat (13.4°, 9.1° and 9.5° from the target, during
+# 小慈's own thinking move, talking bob and face following) and then refused every motion until the next wake, the
+# sleep move included, so 小慈 stayed standing after goodbye. False: a head off its target never ends the stream; a
+# motor fault the daemon reports and motors not known to be on still do (_gaze_trouble). True brings the check back.
+GAZE_SAG_CHECK = False
 NO_GAZE = (0.0, 0.0)
 
 
@@ -701,12 +708,12 @@ class Gestures:
         """The check while the gaze is on: why it must end now (or None), and how many checks in a row found the head
         sagged. A motor fault (an error counts as one), motors not known to be on (an error counts as off), or the head
         measured more than GAZE_SAG_DEG from the last target sent (yaw or pitch; a measurement that fails counts as
-        away) at GAZE_SAG_CHECKS checks in a row."""
+        away) at GAZE_SAG_CHECKS checks in a row; the last only with GAZE_SAG_CHECK."""
         if self._check(self._fault, unknown=True):
             return "the robot reports a motor fault", sagged
         if not self._check(self._motors_enabled, unknown=False):
             return "the robot's motors are not known to be on", sagged
-        if self._measure is None or sent is None:
+        if not GAZE_SAG_CHECK or self._measure is None or sent is None:
             return None, 0
         try:
             yaw, pitch = self._measure()

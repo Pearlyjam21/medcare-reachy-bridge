@@ -527,6 +527,7 @@ RACE = "Task failed with error: time value is out of range [0,1]"
 
 
 @pytest.mark.parametrize("path", ["wake", "sleep"])
+@pytest.mark.usefixtures("motor_fault_check_on")
 def test_opaque_sdk_choreographies_keep_the_fault_latch_even_for_the_race(monkeypatch, path):
     mini = GazeMini()
     robot = awake(mini)
@@ -546,6 +547,7 @@ def test_opaque_sdk_choreographies_keep_the_fault_latch_even_for_the_race(monkey
                                                      (0.1, RACE, False),
                                                      (1.06, "Motor communication error!", False),
                                                      (1.06, RACE + " extra", False)])
+@pytest.mark.usefixtures("motor_fault_check_on")
 def test_goto_race_is_completion_only_at_the_end_of_its_actual_duration(monkeypatch, caplog, path,
                                                                       fraction, error, completed):
     mini = GazeMini()

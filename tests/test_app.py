@@ -19,6 +19,15 @@ from medcare_reachy.web import register_routes
 GOOD = {"app_url": "http://192.168.1.20:8001", "device_token": "rdv1.secret", "language": "zh-TW", "capture_fps": 10}
 
 
+@pytest.fixture(autouse=True)
+def _daemon_answers(monkeypatch):
+    """The real default bridge asks the robot's daemon at every heartbeat (media_status, R5 of 5 Dec 2026): it answers
+    here, so no test in this file makes a network call or waits out its timeout."""
+    from medcare_reachy.bridge import media
+
+    monkeypatch.setattr(media.ReachyRobot, "media_status", lambda self: {"available": True, "released": False})
+
+
 # ── settings ──
 def test_settings_default_to_not_configured(tmp_path):
     store = SettingsStore(tmp_path / "settings.json")
@@ -811,7 +820,7 @@ def test_the_package_and_the_heartbeat_report_the_same_version():
     from medcare_reachy.bridge import __version__
 
     pyproject = Path(__file__).resolve().parents[1] / "pyproject.toml"
-    assert tomllib.loads(pyproject.read_text(encoding="utf-8"))["project"]["version"] == __version__ == "0.18.36"
+    assert tomllib.loads(pyproject.read_text(encoding="utf-8"))["project"]["version"] == __version__ == "0.18.44"
 
 
 def test_the_kept_lines_live_under_the_robot_users_home():

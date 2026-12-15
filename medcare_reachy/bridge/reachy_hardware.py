@@ -65,7 +65,12 @@ def run_emote(robot, preset: str) -> None:
     its duration, and it ends in the neutral pose with hold_head(), so the check-in gestures may start again. The
     motion worker runs it for the GPT-Live agent; the dose flow runs it for its cheer once family confirmed a dose
     (bridge/session.py, outside any live chat). From 0.18.5 a goto that fails (a motor error) ends it without the
-    hold_head: the error goes on to the caller and the head is never moved again from where the fault left it."""
+    hold_head: the error goes on to the caller and the head is never moved again from where the fault left it.
+    A body with choreographies of its own (`emote`: the Kebbi host, which has a face and arms) plays its own."""
+    own = getattr(robot, "emote", None)
+    if callable(own):
+        own(preset)
+        return
     failed = True
     try:
         if preset == "applaud_cheer":

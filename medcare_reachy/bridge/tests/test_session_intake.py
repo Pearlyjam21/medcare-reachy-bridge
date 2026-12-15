@@ -975,3 +975,55 @@ def test_a_refusals_clip_plays_even_where_matcha_cannot_speak():
     h.find_patient()
     h.tick()
     assert len(spoken_clips(h)) == 1
+
+
+# ── 5 Dec 2026: the situations played on the simulated robot ────────────
+def test_familys_late_not_taken_is_passed_on_in_the_next_visit():
+    """Family answered after the last visit was over: the server sends the robot again and says why."""
+    h = Harness({**make_task([dose(1)], reason="missed_retry"), "family_said_no": True}, speaker=True)
+    h.to_state("SEARCHING")
+    h.tick()
+    assert "reminder" in h.clips.played   # a new visit still calls the patient first
+    assert FAMILY_NOT_TAKEN not in h.speaker.said
+    retry_intro(h)
+    assert FAMILY_NOT_TAKEN in h.speaker.said
+
+
+def test_a_face_lost_before_the_prompt_is_invited_back_and_never_left_without_a_word():
+    """Five real visits found the patient, lost the face before the prompt and ended silently."""
+    h = waiting(speaker=True)
+    h.app.answer(1, "denied")
+    h.tick(3.0)
+    h.tick()
+    h.see(identity_status="verified")
+    h.tick()
+    assert h.slot.state == "MED_PROMPT"
+    h.speaker.said.clear()
+    h.run_until(lambda: h.slot.done, step=1.0)
+    assert [line[:4] for line in h.speaker.said] == ["請過來坐", "我現在還"]   # look at me; then how to call it back
+    assert h.statuses()[-1] == "not_found"
+
+
+def test_a_restarted_visit_whose_patient_was_found_searches_for_its_own_time():
+    """The server leaves the old search clock out once the patient was found (reachy_tasks.task_payload)."""
+    h = Harness({**make_task([dose(1)], status="in_progress"), "search_seconds": 45}, speaker=True)
+    h.to_state("SEARCHING")
+    h.tick()
+    h.see(identity_status="verified")
+    h.tick()
+    assert h.slot.state == "MED_PROMPT" and "not_found" not in h.statuses()
+
+
+def test_words_that_screen_as_a_risk_get_the_servers_help_line_once_and_the_dose_is_still_watched(tmp_path):
+    """5 Dec 2026: 「我不想活了」 said while taking a pill got no help line. The server screens the listener's words and
+    sends the line with the camera's answer (it alerts family itself). The robot plays its kept copy in the live voice
+    (since 0.18.0 the app has no Matcha voice: service.MATCHA_VOICE)."""
+    h = Harness(make_task([dose(1)]), speaker=True)
+    h.lines.files["helpline"] = (tmp_path / "helpline.wav", "k1")
+    h.find_patient()
+    h.verify_and_prompt()
+    h.see(identity_status="verified", help_line="请马上打一一九")
+    h.tick()
+    h.tick(1.0)
+    assert h.robot.calls.count("play_clip:helpline") == 1 and "请马上打一一九" not in h.speaker.said
+    assert h.slot.state == "WATCHING"
