@@ -1,23 +1,24 @@
-"""Whisper Base speech-to-text on the robot: "I finished" while a dose is watched, and words in check-ins.
+"""Speech-to-text on the robot: "I finished" while a dose is watched, and words in check-ins.
 
 The slot session turns listening on only while a dose is watched (robot_microphone consent) or during a check-in
 conversation (all check-in consents), and mutes it while the robot speaks. Audio stays in memory: silero VAD cuts
-speech segments and Whisper Base turns each into text. In "done" mode only whether a "finished" phrase or refusal was heard
-leaves this module, and when the patient stopped speaking (`heard_pause()`: Reachy says 「嗯」 while Whisper, ~12 s on
-the Pi, decodes); in "chat" mode the transcript is handed to the session, which sends that text (never audio) to
+speech segments and the robot's recogniser (stt.py: SenseVoice, or Whisper Base when its files are not there) turns each
+into text. In "done" mode only whether a "finished" phrase or refusal was heard
+leaves this module, and when the patient stopped speaking (`heard_pause()`: Reachy says 「嗯」 while the recogniser
+decodes); in "chat" mode the transcript is handed to the session, which sends that text (never audio) to
 the server. Nothing is stored here, and nothing the patient said is logged.
 
 In "done" mode (CONTRACT2 of 19 Oct 2026) each segment is first turned into text by the server's cloud speech-to-text
 (`cloud_stt`: `server_stt`, POST /api/device/stt through the bridge's AppClient, at most CLOUD_STT_SECONDS), and by
-the local Whisper only when that fails (no live voice on the server, no microphone consent there, a 5xx, a timeout,
+the robot's recogniser only when that fails (no live voice on the server, no microphone consent there, a 5xx, a timeout,
 no network): the user asked for it so that the patient's 「我吃完了」 is heard. The claim's rule (`done_phrase`, the
 negations) is unchanged. One INFO line per segment says how it went, never the words:
 `done listener: <seconds> s, <cloud|local>, <ms> ms, <accepted <word>|no finished word|negation|dropped while muted>`.
 After a failed cloud attempt the source reads `local after cloud (<ms> ms)`, the time that attempt took; the other ms
-are the whole decode, cloud and Whisper. "chat" mode (the check-in's text chat) still decodes on the robot only.
+are the whole decode, cloud and robot. "chat" mode (the check-in's text chat) still decodes on the robot only.
 
 "meal" mode (CONTRACT3 of 19 Oct 2026) hears the answer to the meal question 「您有吃飯了嗎？」: the patient's first
-utterance, turned into text the same way as in "done" (the cloud first, the local Whisper as the fallback). Only what
+utterance, turned into text the same way as in "done" (the cloud first, the robot's recogniser as the fallback). Only what
 it says leaves this module (`meal_heard()`: `meal_answer`'s "not_eaten", "eaten" or None, and who wrote the text),
 never the words, and nothing is logged here (the session logs the one line). From 0.18.29 ongoing speech is cut at
 MEAL_SEGMENT_SECONDS (to the next VAD window), through the same segment gate and decoding. Since the review of
@@ -89,12 +90,12 @@ ACK_ECHO_SECONDS = 0.5
 # while Reachy's 「嗯」 may still be echoing, or being decoded, is waited for (its words decide) up to THINK_WAIT_SECONDS.
 THINK_AFTER_SECONDS = 0.5
 THINK_WAIT_SECONDS = 2.0
-# How Whisper writes a 「嗯」 or a filler like it, at the start of a transcript. Characters that also begin
+# How speech-to-text writes a 「嗯」 or a filler like it, at the start of a transcript. Characters that also begin
 # words (恩人, 额头, 唔係, 哼歌) count only on their own.
 ACK_LEAD = re.compile(r"^(?:[\W_]*(?:[嗯呃]+|[恩额唔哼]+(?![^\W_])|m+-?h?m+(?![a-z])|hm+(?![a-z])))+[\W_]*",
                       re.IGNORECASE)
 # Reachy's thinking phrases (clips/manifest.json "variants" > "thinking": 「我再想一下喔。」「讓我想一想喔。」
-# 「我想想看喔。」) in the Simplified words Whisper writes back. Rendered with the robot's voice and played through
+# 「我想想看喔。」) in the Simplified words SenseVoice writes back. Rendered with the robot's voice and played through
 # a simulated speaker and room, it wrote them word for word, or without the closing 哦; with the echo's start or end
 # lost, the rest of the phrase (THINKING_FORMS); also 在 for 再 and 喔 for 哦, and with the patient talking at the
 # same time 叫 for 让 and 享/响 for 想 (_SOUND_ALIKES).
@@ -127,7 +128,7 @@ THINKING_LEAD = re.compile(r"^(?:%s)(?=[\W_]|$)[\W_]*" % "|".join(map(_thinking_
 # echo guard: the answer to 「您有吃飯了嗎？」 often comes at once.
 DONE_MUTE_TAIL_SECONDS = 0.8
 MUTE_TAILS = {"done": DONE_MUTE_TAIL_SECONDS, "chat": MUTE_TAIL_SECONDS, "meal": MUTE_TAIL_SECONDS}
-CLOUD_STT_SECONDS = 8.0          # done: the server's text of one segment (AppClient.stt); local Whisper after this long
+CLOUD_STT_SECONDS = 8.0          # done: the server's text of one segment (AppClient.stt); the robot's recogniser after this long
 MAX_QUEUED_SEGMENTS = 8
 # chat: a turn waits at most this long for speech the voice detector still hears (counted from when its first waiting
 # segment ended, or Reachy stopped speaking if later): then what is decoded goes to the session ("capped" in its
@@ -144,7 +145,6 @@ ECHO_WINDOW = 1.5
 MODES = ("done", "chat", "meal")
 IDLE_SLEEP = 0.02
 SUSPEND_WAIT_SECONDS = 1.0       # suspend(): the longest it waits for a microphone read in progress to end
-LANGUAGE_CODES = {"zh-TW": "zh", "en": "en"}
 # Nice value of the listener thread and the decoder threads it starts: when the Pi is busy, speech yields to the
 # camera stream. On 2 Oct 2026, while a dose was watched, decoding the patient's "I finished" coincided with the
 # frame stream falling from 10 to 6-7 fps for about 3 s (the server needs 12). The ~1 s stream gaps seen that day
@@ -358,7 +358,7 @@ def _another_time(text: str | None) -> bool:
 
 def done_phrase(text: str | None) -> str | None:
     """The words in a transcript that say the medicine was taken, or None."""
-    # Decide within the watch's few seconds, including offline with local Whisper. The server's
+    # Decide within the watch's few seconds, including offline with the robot's recogniser. The server's
     # app/services/tool_intents.py claims_intake judges chat turns at a different moment, not this watch.
     if _another_time(text):
         return None
@@ -426,7 +426,7 @@ def server_stt(app, loop, timeout: float = CLOUD_STT_SECONDS):
     itself gives up after its STT_TIMEOUT, and after a timeout or no connection answers None at once for its
     STT_BACKOFF_SECONDS) on the bridge's event loop `loop`, and waits for it at most `timeout` and a
     second for the loop. None on any failure (the loop closed by a restart included; the request is then cancelled),
-    so the local Whisper decodes the segment."""
+    so the robot's recogniser decodes the segment."""
 
     def transcribe(segment, language: str) -> str | None:
         request = app.stt(to_pcm16(segment), language)
@@ -478,7 +478,7 @@ class _Heard(NamedTuple):
     speech: float      # seconds of voiced audio
     ended: float       # when the patient stopped speaking
     released: float    # when the VAD released the segment
-    decode: float      # seconds Whisper took
+    decode: float      # seconds the recogniser took
 
 
 class _MicClock:
@@ -537,10 +537,6 @@ def to_mono_16k(samples, rate: int) -> np.ndarray:
     return resample(samples, rate, SAMPLE_RATE)
 
 
-_whisper_models: dict = {}
-_whisper_models_lock = threading.Lock()
-
-
 def make_vad(models_dir: Path):
     """silero VAD (sherpa_onnx) with the listener's settings. The live chat's voice detector (live.SpeechStart) is
     built here too, so both hear speech begin and end alike."""
@@ -556,24 +552,9 @@ def make_vad(models_dir: Path):
 
 
 def _speech_models(models_dir: Path, language: str):
-    from faster_whisper import WhisperModel
+    from medcare_reachy.bridge.stt import load_recognizer
 
-    key = str(models_dir)
-    with _whisper_models_lock:
-        if key not in _whisper_models:
-            _whisper_models[key] = WhisperModel(
-                "base", device="cpu", compute_type="int8", cpu_threads=2,
-                download_root=str(models_dir / "whisper"))
-        recognizer = _whisper_models[key]
-    vad = make_vad(models_dir)
-
-    def transcribe(segment: np.ndarray) -> str:
-        chunks, _ = recognizer.transcribe(
-            segment, language=LANGUAGE_CODES.get(language, "zh"), beam_size=1,
-            condition_on_previous_text=False, vad_filter=False)
-        return "".join(chunk.text for chunk in chunks).strip()
-
-    return vad, transcribe
+    return make_vad(models_dir), load_recognizer(models_dir, language)
 
 
 class DoneListener:
@@ -608,9 +589,10 @@ class DoneListener:
         # (began, ended, mode) -> whether that segment is the patient's, asked on this thread right after the voice
         # detector cut it: the slot session's gate (the patient seen near it); None keeps every segment.
         self.accept_segment = accept_segment
-        # "done": (segment, language) -> its text from the server, or None (then the local Whisper): `server_stt`,
+        # "done": (segment, language) -> its text from the server, or None (then the robot's recogniser): `server_stt`,
         # set by the bridge once its server client is up (service.default_bridge) and cleared before that closes.
         self.cloud_stt = None
+        self.recognizer = None   # stt.Recognizer once the models are loaded
         # The wake call's idle ear (bridge/wake.py WakeEar, robot app 0.18.6), or None: while no slot has the listener
         # on, nothing holds it and no live chat or family call has the microphone, each chunk read goes to it (16 kHz
         # mono) when it wants audio, instead of being thrown away. This thread stays the microphone's one reader.
@@ -655,6 +637,11 @@ class DoneListener:
         self._think_at: float | None = None   # chat: when the thinking phrase is due (think_aloud)
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
+
+    def stt_status(self) -> dict | None:
+        """The settings page: which model turns speech into text on the robot, and why it is not SenseVoice; None
+        before one is loaded."""
+        return None if self.recognizer is None else self.recognizer.status()
 
     # ── control (called from the slot session) ──
     def start(self) -> None:
@@ -869,7 +856,7 @@ class DoneListener:
 
         Handed over as soon as the last segment is decoded, unless the VAD hears the patient speaking again: then
         that segment is waited for and joined to the rest. A segment the VAD has already cut is always waited for,
-        however long its decode takes (Whisper: 13-42 s a segment on the Pi), so words split by a pause stay one turn
+        however long its decode takes (Whisper Base: 13-42 s a segment on the Pi), so words split by a pause stay one turn
         for the server's keyword screen (「我不想…活了」). Only speech the VAD still hears is waited for at most
         MAX_TURN_WAIT_SECONDS from when the first waiting segment ended (or Reachy stopped speaking, if later): then
         what is decoded goes, `capped` is true in its metrics, and what the patient says until Reachy begins to answer
@@ -980,6 +967,7 @@ class DoneListener:
         lower_thread_priority()   # before loading: model worker threads inherit the lower priority
         try:
             vad, transcribe = self._load(self.models_dir, self.language)
+            self.recognizer = transcribe
         except Exception:
             log.exception("speech models failed to load; listening for 'I finished' is off")
             self.available = False
@@ -1206,15 +1194,15 @@ class DoneListener:
     def _transcribe(self, segment: np.ndarray, transcribe, mode: str) -> tuple[str, str]:
         """Worker: a segment's text and who wrote it ("cloud", "local", or "local after cloud (<ms> ms)": the time the
         failed cloud attempt took, so the log shows how much of a slow decision it was). In "done" and "meal" the
-        server's speech-to-text first (`cloud_stt`), and the local Whisper only when that is not set or failed; "chat"
-        is always the local one."""
+        server's speech-to-text first (`cloud_stt`), and the robot's recogniser only when that is not set or failed;
+        "chat" is always the robot's."""
         cloud = self.cloud_stt
         if mode in ("done", "meal") and cloud is not None:
             asked = self.clock()
             try:
                 text = cloud(segment, self.language)
             except Exception as error:   # server_stt answers None for failures; anything else is one more of them
-                log.debug("the server's speech-to-text failed (%s); the local Whisper decodes", type(error).__name__)
+                log.debug("the server's speech-to-text failed (%s); the robot decodes", type(error).__name__)
                 text = None
             if isinstance(text, str):
                 return text, "cloud"

@@ -47,6 +47,12 @@ function wakeText(wake) {
   return `not listening${wake.reason ? ` (${wake.reason})` : ""}`;
 }
 
+// Which model turns speech into text on the robot itself, and why it is not the fast one (bridge/stt.py).
+function sttText(stt) {
+  if (!stt) return null;
+  return stt.problem ? `${stt.model}, slow: SenseVoice is off (${stt.problem})` : stt.model;
+}
+
 function show(status) {
   const state = document.getElementById("state");
   state.textContent = STATE_TEXT[status.state] || status.state;
@@ -62,6 +68,7 @@ function show(status) {
     ["Emotion", emotionText(status.emotion)],
     ["Current step", status.slot_state],
     ["Wake by name", wakeText(status.wake)],
+    ["Speech to text on the robot", sttText(status.speech_to_text)],
     ["Missing voice clips", status.missing_clips],
   ];
   for (const [label, value] of rows) {

@@ -136,15 +136,16 @@ def file_sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
-def model_problems(folder: Path, digest=file_sha256) -> list[str]:
-    """What is wrong with the spotter's model files in `folder` (missing, or not the pinned file); [] when nothing."""
+def model_problems(folder: Path, digest=file_sha256, expected: dict[str, str] = MODEL_SHA256) -> list[str]:
+    """What is wrong with the model files in `folder` (missing, or not the pinned file: `expected`, the spotter's or
+    stt.py's); [] when nothing."""
     problems = []
-    for name, expected in MODEL_SHA256.items():
+    for name, pin in expected.items():
         path = Path(folder) / name
         try:
             if not path.is_file():
                 problems.append(f"no {name}")
-            elif digest(path) != expected:
+            elif digest(path) != pin:
                 problems.append(f"{name} is not the pinned file (SHA-256)")
         except OSError as error:
             problems.append(f"{name} could not be read ({type(error).__name__})")

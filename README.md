@@ -187,6 +187,21 @@ server's recovery wait, it sends the cached repeat line and falls back to text c
 present. Echo-only rejection, double talk, long pauses, CPU cost and the complete recovery path still need
 measurement on the robot; passing synthetic tests does not establish real-room echo rejection.
 
+## Speech-to-text on the robot (19 Dec 2026, not installed yet)
+
+When the server's speech-to-text does not answer, and always in the text chat, the robot reads the patient's words
+itself. `bridge/stt.py` is the one owner of how: SenseVoice-Small, or Whisper Base when SenseVoice's two files are not
+there, are not the pinned ones, or fail, also in the middle of a visit (the same words are then read again). The log
+says which (`[STARTUP] speech-to-text on the robot: ...`, an ERROR when it is not SenseVoice) and so does the settings
+page ("Speech to text on the robot"). Never both in memory.
+
+The files are 230 MB and `scripts/install.sh` does not bring them. Once, with the robot idle:
+
+    python tools/deploy_to_robot.py --speech-model --speech-from C:/medcareai/MedAiCarePlus/models/attention/sensevoice
+
+Back to Whisper: remove `~/.medcare_reachy/models/stt/sensevoice` on the robot and restart the app. What it gains and
+where it is worse was measured on the laptop: `C:/medcareai/notes/2026-12-19-board/stt-accuracy/README.md`.
+
 ## No Matcha (0.18.0, test)
 
 From 0.18.0 小慈 speaks only in the live voice (GPT-Live's): the user asked on 15 Nov 2026 to remove the Matcha voice

@@ -74,14 +74,15 @@ def test_the_line_ids_are_every_line_the_server_renders_in_the_live_voice():
     """The contract of 19 Oct 2026: the 8 lines of 0.16.0, every clip of the manifest (the thinking variants in
     order), the two lines of the wait for family's answer, and the dose flow's three per-patient lines; CONTRACT2 of
     the same day: the meal question and the three lines after a dose went to family; CONTRACT3: the line when the
-    patient has not eaten yet; the wake call (0.18.6): wake_ack, right after intake_high."""
+    patient has not eaten yet; the wake call (0.18.6): wake_ack, right after intake_high; too_many_people (19 Dec)."""
     assert LINE_IDS == ("checkin_greeting", "opening", "reminder_lead", "repeat", "helpline", "rest", "medicine",
                         "wind_down",
                         "wake_greeting", "reminder", "searching", "waiting_for_patient", "waiting_for_tablet",
                         "say_when_done", "med_prompt_generic", "already_taken", "confirm_with_caregiver", "help",
                         "thanks", "ack", "thinking_1", "thinking_2", "thinking_3", "family_no_answer", "retry_limit",
                         "not_patient", "dose_search", "family_not_taken", "family_taken", "meal_check", "intake_low", "intake_mid",
-                        "intake_high", "wake_ack", "meal_not_yet", "demo_patient_call", "medicine_not_found", "medicine_invitation", "refuse_encourage")
+                        "intake_high", "wake_ack", "meal_not_yet", "demo_patient_call", "medicine_not_found", "medicine_invitation", "refuse_encourage",
+                        "too_many_people")
     clips = set(load_manifest()["clips"])
     assert clips <= set(LINE_IDS) and len(set(LINE_IDS)) == len(LINE_IDS)
 

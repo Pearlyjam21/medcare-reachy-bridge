@@ -4,6 +4,7 @@ import json
 import logging
 import threading
 import time
+import types
 from pathlib import Path
 
 import numpy as np
@@ -230,6 +231,10 @@ def test_service_runs_reports_and_stops(tmp_path):
     status = service.status()
     assert status["landmark_fps"] == 9.8 and status["missing_clips"] == 11 and status["robot_reachable"] is True
     assert status["camera_fps"] == 10.0   # what the camera delivers: the ceiling for the landmark rate
+    assert status["speech_to_text"] is None   # no listener, or none loaded yet
+    why = {"model": "Whisper Base", "problem": "no model.int8.onnx in /models/sensevoice"}
+    service._runner.voice = types.SimpleNamespace(stt_status=lambda: why)
+    assert service.status()["speech_to_text"] == why   # the settings page says which model reads the patient's words
     service.stop()
     assert service.status()["state"] == "stopped" and runs[0]["capture_fps"] == 10.0
 
@@ -820,7 +825,7 @@ def test_the_package_and_the_heartbeat_report_the_same_version():
     from medcare_reachy.bridge import __version__
 
     pyproject = Path(__file__).resolve().parents[1] / "pyproject.toml"
-    assert tomllib.loads(pyproject.read_text(encoding="utf-8"))["project"]["version"] == __version__ == "0.18.44"
+    assert tomllib.loads(pyproject.read_text(encoding="utf-8"))["project"]["version"] == __version__ == "0.18.45"
 
 
 def test_the_kept_lines_live_under_the_robot_users_home():

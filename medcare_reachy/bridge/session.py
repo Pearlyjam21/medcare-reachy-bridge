@@ -9,7 +9,7 @@ While a dose is watched, and only while the task says the patient's microphone c
 current, `voice` listens for the patient saying they have finished. Saying so is a claim, not
 evidence: if the camera does not resolve the dose within DONE_GRACE, it goes to caregiver
 confirmation as `patient_claim`. Reachy says 「嗯」 the moment the listener's voice detector closes what the patient
-said (`ack` clip, before Whisper decodes it) and 「謝謝您！」 (`thanks`) as soon as the claim is heard, once per prompt.
+said (`ack` clip, before it is decoded) and 「謝謝您！」 (`thanks`) as soon as the claim is heard, once per prompt.
 
 While a dose is watched, `mood` (multimodal emotion, optional) is told when the watching starts and ends and
 what it saw and heard goes into the dose's confirmation evidence ("emotion").
@@ -74,7 +74,7 @@ never answered late: aborted (wake_stale), and nothing moves.
 
 The quick fixes 3 (CONTRACT3): after the meal question Reachy listens for the answer (MEAL_ANSWER, instead of the
 pause, whenever it may listen): up to MEAL_ANSWER_SECONDS for the patient to begin, then that one utterance, turned
-into text by the server first and Whisper as the fallback (voice.py "meal" mode, voice.meal_answer). "Not eaten yet":
+into text by the server first and the robot's recogniser as the fallback (voice.py "meal" mode, voice.meal_answer). "Not eaten yet":
 「{name}，這個藥要吃完飯後再吃喔。等您吃過飯，我再來陪您吃藥。」, nothing filed, only after-meal doses still to prompt keep their status
 with the outcome meal_not_eaten. Other doses go on to the prompt; with none left, Reachy rests (WIND_DOWN without its
 line, no check-in). Anything else: the prompt.
@@ -192,7 +192,7 @@ MEAL_CHECK = {"zh-TW": "您有吃饭了吗？", "en": "Have you eaten yet?"}
 MEAL_CHECK_FETCH_SECONDS = 3.0
 MEAL_CHECK_PAUSE_SECONDS = 3.0
 # The answer's window (CONTRACT3): this long for the patient to begin to speak, and never longer than the limit while
-# their words are decoded (a segment lasts at most 8 s, the cloud at most 9 s, then Whisper on the Pi).
+# their words are decoded (a segment lasts at most 8 s, the cloud at most 9 s, then the robot's recogniser).
 MEAL_ANSWER_SECONDS = 8.0
 MEAL_ANSWER_LIMIT_SECONDS = 40.0
 # The 8 s count from when the listener began to listen (voice.listening_since: the question's tail after it), and
@@ -242,8 +242,13 @@ STRANGER_CLEAR_SECONDS = 3.0
 STRANGER_PATIENT_GRACE = 3.0
 STRANGER_FRESH_SECONDS = 1.5
 STRANGER_MAX_LINES = 2
+# What 小慈 says to the people in view who are not the patient, and how its log line names it: one line or the other,
+# with the same timing and one shared limit (STRANGER_*). The server decides which (stranger_line). During the
+# medicine itself (MED_PROMPT, WATCHING) only the second is said.
+STRANGER_LINES = {"not_patient": "someone who is not the patient is in view; 小慈 asks for the patient",
+                  "too_many_people": "too many people in view; 小慈 asks the others to step back"}
 # These lines validate their current copy on demand instead of joining the wake refresh.
-ON_DEMAND_LINES = ("not_patient", "dose_search", "demo_patient_call", "meal_check", "meal_not_yet")
+ON_DEMAND_LINES = (*STRANGER_LINES, "dose_search", "demo_patient_call", "meal_check", "meal_not_yet")
 # Fail closed after the app has been unreachable this long. 10 s until 19 Oct 2026: a server rebuild (`docker compose
 # up -d --build app`) measured 13.7 s down and put Reachy to sleep mid-slot (issue 8 of the resilience audit).
 UNREACHABLE_LIMIT = 30.0
@@ -268,6 +273,13 @@ DOSE_FOCUS = {SEARCHING: "search", MEAL_ANSWER: "search", MED_PROMPT: "intake", 
 def fresh_sighting(at, since, now):
     """Whether this visit has a fresh stranger sighting."""
     return at is not None and at >= since and 0 <= now - at <= STRANGER_FRESH_SECONDS
+
+
+def stranger_line(latest):
+    """The line the server's last face check asks for, and that check's frame: one other person in view, or several
+    (19 Dec 2026). It sends neither once the patient is found; an older server never sends the second."""
+    seq = latest.get("stranger_frame_seq")
+    return ("not_patient", seq) if seq is not None else ("too_many_people", latest.get("crowd_frame_seq"))
 
 
 def stranger_seen(identity, latest, seq):
@@ -840,7 +852,7 @@ class SlotSession:
     async def _meal_answer(self):
         """The answer's window after the meal question (CONTRACT3 of 19 Oct 2026): the listener in "meal" mode
         (_sync_voice) hears the patient's first utterance, turned into text by the server's speech-to-text first and
-        the local Whisper as the fallback, and says what it answered (voice.meal_answer), never the words. The window
+        the robot's recogniser as the fallback, and says what it answered (voice.meal_answer), never the words. The window
         ends when that is decoded, when the patient has not begun to speak within MEAL_ANSWER_SECONDS of when the
         listener began to listen (plus MEAL_ONSET_SECONDS), at MEAL_ANSWER_LIMIT_SECONDS whatever happens (a WARNING
         when their words were never decoded), or when Reachy may no longer listen (the microphone consent withdrawn);
@@ -1032,7 +1044,7 @@ class SlotSession:
             await self._start_search_speech("dose_search")
         if medicine:
             if (now - search_since >= self.medicine_call_seconds and not self.search_called
-                    and (self.search_speech_line != "not_patient"
+                    and (self.search_speech_line not in STRANGER_LINES
                          or self.search_speech is None or self.search_speech.done())):
                 self.search_called = True
                 await self._start_search_speech("medicine_invitation")
@@ -1098,8 +1110,9 @@ class SlotSession:
 
     def _stranger_in_view(self, now):
         latest, at = self._latest(), self.stream.latest_at
-        seq = latest.get("stranger_frame_seq")
-        return (self.state == SEARCHING and self.stream.camera.state == "ok"
+        line, seq = stranger_line(latest)
+        return ((self.state == SEARCHING or line == "too_many_people" and self.state in (MED_PROMPT, WATCHING))
+                and self.stream.camera.state == "ok"
                 and at is not None and fresh_sighting(at, self.since, now)
                 and stranger_seen(latest.get("identity_status"), latest, seq)
                 and now - self.stranger_patient_at >= STRANGER_PATIENT_GRACE
@@ -1118,7 +1131,7 @@ class SlotSession:
             self.stranger_since = self.stranger_clear_since = None
         if not fresh:
             return
-        seq = latest.get("stranger_frame_seq")
+        line, seq = stranger_line(latest)
         observation = (latest.get("frame_seq"), seq)
         if observation == self.stranger_observation:
             return   # polling/landmark replies cannot turn one recognition into three seconds of proof
@@ -1140,9 +1153,11 @@ class SlotSession:
                 return
             self.stranger_announced = True
             self.stranger_count += 1
-            log.info("slot %s: someone who is not the patient is in view; 小慈 asks for the patient (%d of %d)",
-                     self.task_id, self.stranger_count, STRANGER_MAX_LINES)
-            await self._start_search_speech("not_patient")
+            log.info("slot %s: %s (%d of %d)", self.task_id, STRANGER_LINES[line], self.stranger_count,
+                     STRANGER_MAX_LINES)
+            await self._start_search_speech(line)
+            if self.state != SEARCHING:
+                await self._hear_out_search_speech()
         else:
             self.stranger_since = None
             self.stranger_last_at = at
@@ -1151,12 +1166,25 @@ class SlotSession:
             elif at - self.stranger_clear_since >= STRANGER_CLEAR_SECONDS:
                 self.stranger_announced = False
 
+    async def _hear_out_search_speech(self):
+        """The steps of the medicine itself say one line at a time, inside their tick: so they wait for this one too,
+        and it is cut once the patient is seen, or the camera or the server has something for the visit."""
+        while self.search_speech is not None and not self.search_speech.done():
+            await asyncio.wait({self.search_speech}, timeout=LIVE_POLL_SECONDS)
+            latest = self._latest()
+            if (self.stop_reason or latest.get("identity_status") == "verified" or latest.get("candidate")
+                    or latest.get("recorded") or (latest.get("help_line") and not self.help_said)):
+                await self._stop_search_speech()
+
     def _search_text(self, line_id):
         name = self.task.get("call_name") or self.task.get("patient_name")
         if self.language == "zh-TW":
             person = name or "您"
             return {"not_patient": (f"您不是{name}喔。請幫我叫{name}到我面前來吃藥。" if name else
                                     "您不是這次要吃藥的人喔。請幫我叫要吃藥的人到我面前來。"),
+                    "too_many_people": (f"不好意思，人太多了，我看不清楚{name}。請其他人往後站一點，請{name}到我面前來吃藥。"
+                                        if name else
+                                        "不好意思，人太多了，我看不清楚。請其他人往後站一點，請要吃藥的人到我面前來。"),
                     "dose_search": f"吃藥的時間到了，我來找{person}吃藥。",
                     "demo_patient_call": f"{person}，請過來坐在鏡頭前面，我陪您吃藥。",
                     "medicine_invitation": "請過來坐在我面前，讓鏡頭看見您的臉，我陪您吃藥。",
@@ -1166,6 +1194,11 @@ class SlotSession:
         return {"not_patient": (f"You're not {name}. Please ask {name} to come in front of me to take the medicine."
                                 if name else "You're not the person I'm looking for. Please ask them to come "
                                 "in front of me to take their medicine."),
+                "too_many_people": (f"Excuse me, there are too many people and I can't see {name} clearly. Everyone "
+                                    f"else, please step back a little. {name}, please come in front of me to take "
+                                    "your medicine." if name else
+                                    "Excuse me, there are too many people and I can't see clearly. Please step back a "
+                                    "little, and let the person who takes this medicine come in front of me."),
                 "dose_search": f"It's time for your medicine. I've come to find {person}.",
                 "demo_patient_call": f"{name + ', ' if name else ''}please come and sit in front of the camera.",
                 "medicine_invitation": "Please come and sit in front of me so the camera can see your face. "
@@ -1198,7 +1231,7 @@ class SlotSession:
             if path is None and self.lines:
                 try:
                     fetched = await asyncio.wait_for(self.lines.fetch(line_id),
-                                                     NOT_PATIENT_FETCH_SECONDS if line_id == "not_patient"
+                                                     NOT_PATIENT_FETCH_SECONDS if line_id in STRANGER_LINES
                                                      else min(.5, DOSE_SEARCH_FETCH_SECONDS))
                 except Exception:
                     pass
@@ -1210,7 +1243,8 @@ class SlotSession:
                 if line_id == "dose_search" and (not name or self.language != "zh-TW"):
                     audio = None
                 else:
-                    text = {"not_patient": text, "dose_search": DOSE_SEARCH.format(name=name or "您"),
+                    text = {"not_patient": text, "too_many_people": text,
+                            "dose_search": DOSE_SEARCH.format(name=name or "您"),
                             "demo_patient_call": f"{name + '，' if name else ''}请过来坐在镜头前面，我陪您吃药。",
                             "medicine_invitation": text,
                             "medicine_not_found": text}[line_id]
@@ -1223,7 +1257,7 @@ class SlotSession:
                     return
             else:
                 audio = None
-            if line_id == "not_patient" and not self._stranger_in_view(self.clock.monotonic()):
+            if line_id in STRANGER_LINES and not self._stranger_in_view(self.clock.monotonic()):
                 return   # the patient may have appeared while the line was being fetched/synthesized
             if self.voice is not None:
                 self.voice.note_spoken(text)
@@ -1367,6 +1401,7 @@ class SlotSession:
         identity = latest.get("identity_status")
         if identity != "verified":
             # Never prompt anyone the server has not verified in this session.
+            await self._check_search_stranger(identity, self.clock.monotonic())
             await self._check_wrong_person(identity)
             waited = self.clock.monotonic() - self.since
             if waited >= self.search_seconds or await self._reintake_ending():
@@ -1490,6 +1525,8 @@ class SlotSession:
                 await self._family_line("retry_limit", self._line(RETRY_LIMIT))
                 self._next_dose()
             return
+        if self.watch_chat.task is None:   # never over 小慈's answer to the patient
+            await self._check_search_stranger(latest.get("identity_status"), now)
         if self._walked_away(latest.get("identity_status"), now):
             self.outcomes[dose["intk_id"]] = "left_pending"
             await self._file_event(dose, "patient_left", latest)
@@ -3103,7 +3140,7 @@ class SlotSession:
             self.done_at, self.done_word = now, word
 
     async def _answer_utterance(self) -> None:
-        """WATCHING: the moment the listener's voice detector closes what the patient said, before Whisper decodes it
+        """WATCHING: the moment the listener's voice detector closes what the patient said, before it is decoded
         (~12 s on the Pi), Reachy says 「嗯」 so they know it heard, as in the check-in (`_start_ack`: not waited for,
         the listener told for its echo guard). Once per utterance; none once the claim is heard (its thanks
         follows), none for speech that began while Reachy's 「嗯」 could be echoing, nothing without the clip."""

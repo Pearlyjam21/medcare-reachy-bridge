@@ -248,16 +248,24 @@ def test_the_sherpa_onnx_version_is_read_from_the_last_line(output, problem):
 def test_the_spotter_files_and_pins_are_the_apps_and_the_servers():
     from medcare_reachy.bridge import wake
 
-    assert deploy.KWS_SHA256 == wake.MODEL_SHA256 and set(deploy.KWS_FILES) == set(wake.MODEL_SHA256)
-    assert Path.home() / deploy.KWS_DIR == wake.KWS_DIR
-    assert deploy.KWS_URL == ("https://github.com/k2-fsa/sherpa-onnx/releases/download/kws-models/"
+    assert deploy.KWS.sha256 == wake.MODEL_SHA256 and set(deploy.KWS.files) == set(wake.MODEL_SHA256)
+    assert Path.home() / deploy.KWS.folder == wake.KWS_DIR
+    assert deploy.KWS.url == ("https://github.com/k2-fsa/sherpa-onnx/releases/download/kws-models/"
                               "sherpa-onnx-kws-zipformer-zh-en-3M-2025-12-20.tar.bz2")
-    assert deploy.KWS_URL.endswith(f"/{deploy.KWS_ARCHIVE_DIR}.tar.bz2")
+    assert deploy.KWS.archive_dir == "sherpa-onnx-kws-zipformer-zh-en-3M-2025-12-20"
     # the release's names, renamed as the server's models/attention/SOURCE.md says
-    assert deploy.KWS_FILES == {"encoder.int8.onnx": "encoder-epoch-13-avg-2-chunk-16-left-64.int8.onnx",
+    assert deploy.KWS.files == {"encoder.int8.onnx": "encoder-epoch-13-avg-2-chunk-16-left-64.int8.onnx",
                                 "decoder.onnx": "decoder-epoch-13-avg-2-chunk-16-left-64.onnx",
                                 "joiner.int8.onnx": "joiner-epoch-13-avg-2-chunk-16-left-64.int8.onnx",
                                 "tokens.txt": "tokens.txt"}
+
+
+def test_the_speech_models_files_and_pins_are_the_apps():
+    from medcare_reachy.bridge import stt, voice
+
+    assert deploy.SPEECH.sha256 == stt.SENSEVOICE_SHA256 and set(deploy.SPEECH.files) == set(stt.SENSEVOICE_SHA256)
+    assert Path.home() / deploy.SPEECH.folder == voice.STT_DIR / stt.SENSEVOICE_DIR
+    assert deploy.SPEECH.archive_dir == "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17"
 
 
 def sha256sum_lines(digests: dict) -> str:
@@ -265,32 +273,33 @@ def sha256sum_lines(digests: dict) -> str:
 
 
 def test_the_robots_sha256sum_is_read_and_each_wrong_or_missing_file_named():
-    right = dict(deploy.KWS_SHA256)
-    assert deploy.kws_bad(deploy.parse_sha256sum(sha256sum_lines(right))) == []
+    right = dict(deploy.KWS.sha256)
+    assert deploy.bad_files(deploy.KWS, deploy.parse_sha256sum(sha256sum_lines(right))) == []
     wrong = {**right, "joiner.int8.onnx": "0" * 64}
     del wrong["tokens.txt"]
-    assert deploy.kws_bad(deploy.parse_sha256sum(sha256sum_lines(wrong))) == ["joiner.int8.onnx", "tokens.txt"]
-    assert deploy.kws_bad(deploy.parse_sha256sum("")) == list(deploy.KWS_SHA256)
+    assert deploy.bad_files(deploy.KWS, deploy.parse_sha256sum(sha256sum_lines(wrong))) == ["joiner.int8.onnx",
+                                                                                           "tokens.txt"]
+    assert deploy.bad_files(deploy.KWS, deploy.parse_sha256sum("")) == list(deploy.KWS.sha256)
 
 
 def test_the_download_command_unpacks_renames_through_part_files_and_cleans_up():
-    command = deploy.kws_download_command()
-    assert deploy.KWS_URL in command and "set -e" in command and "trap 'rm -rf \"$T\"' EXIT" in command
+    command = deploy.download_command(deploy.KWS)
+    assert deploy.KWS.url in command and "set -e" in command and "trap 'rm -rf \"$T\"' EXIT" in command
     assert "K=~/.medcare_reachy/models/stt/kws" in command
     # only the four files, unpacked by the apps venv's Python in one pass (no bzip2 program on the robot needed)
     assert "tar -" not in command and "bzip2" not in command
     assert (f"{deploy.PYTHON} -c \"import sys, tarfile; " in command
-            and f"\"$T/kws.tar.bz2\" \"$T\" {deploy.KWS_ARCHIVE_DIR} {' '.join(deploy.KWS_FILES.values())};" in command)
-    for name, source in deploy.KWS_FILES.items():
-        assert (f'cp "$T/{deploy.KWS_ARCHIVE_DIR}/{source}" "$K/{name}.part" && mv "$K/{name}.part" "$K/{name}"'
+            and f"\"$T/model.tar.bz2\" \"$T\" {deploy.KWS.archive_dir} {' '.join(deploy.KWS.files.values())};" in command)
+    for name, source in deploy.KWS.files.items():
+        assert (f'cp "$T/{deploy.KWS.archive_dir}/{source}" "$K/{name}.part" && mv "$K/{name}.part" "$K/{name}"'
                 in command)
-    assert deploy.kws_check_command() == ("cd ~/.medcare_reachy/models/stt/kws 2>/dev/null && sha256sum "
+    assert deploy.check_command(deploy.KWS) == ("cd ~/.medcare_reachy/models/stt/kws 2>/dev/null && sha256sum "
                                           "encoder.int8.onnx decoder.onnx joiner.int8.onnx tokens.txt 2>/dev/null "
                                           "|| true")
 
 
-class KwsRobot:
-    """The robot as install_kws sees it: what sha256sum answers before and after the install, and the commands."""
+class ModelRobot:
+    """The robot as install_model sees it: what sha256sum answers before and after the install, and the commands."""
 
     def __init__(self, before: dict, after: dict, fail: bool = False):
         self.answers, self.commands, self.fail, self.puts = [before, after], [], fail, []
@@ -324,75 +333,99 @@ class KwsRobot:
         return Sftp()
 
 
-def test_spotter_files_already_right_are_left_alone(capsys):
-    robot = KwsRobot(dict(deploy.KWS_SHA256), {})
-    assert deploy.install_kws(robot) is True
-    assert robot.commands == [deploy.kws_check_command()]
+BOTH = pytest.mark.parametrize("model", [deploy.KWS, deploy.SPEECH], ids=["spotter", "speech"])
+
+
+@BOTH
+def test_model_files_already_right_are_left_alone(capsys, model):
+    robot = ModelRobot(dict(model.sha256), {})
+    assert deploy.install_model(robot, model) is True
+    assert robot.commands == [deploy.check_command(model)]
     assert "already on the robot" in capsys.readouterr().out
 
 
-def test_missing_spotter_files_are_downloaded_on_the_robot_and_checked_again(capsys):
-    robot = KwsRobot({}, dict(deploy.KWS_SHA256))
-    assert deploy.install_kws(robot) is True
-    assert robot.commands == [deploy.kws_check_command(), deploy.kws_download_command(), deploy.kws_check_command()]
+@BOTH
+def test_missing_model_files_are_downloaded_on_the_robot_and_checked_again(capsys, model):
+    robot = ModelRobot({}, dict(model.sha256))
+    assert deploy.install_model(robot, model) is True
+    check = deploy.check_command(model)
+    assert robot.commands == [check, deploy.download_command(model), check]
     assert "installed and SHA-256 checked" in capsys.readouterr().out
 
 
-def test_a_failed_download_or_a_wrong_file_after_it_leaves_the_wake_call_off_with_a_warning(capsys):
-    assert deploy.install_kws(KwsRobot({}, {}, fail=True)) is False
-    assert "WARNING wake call" in capsys.readouterr().out
-    assert deploy.install_kws(KwsRobot({}, {**deploy.KWS_SHA256, "decoder.onnx": "1" * 64})) is False
-    assert "decoder.onnx" in capsys.readouterr().out
+@BOTH
+def test_a_failed_download_or_a_wrong_file_after_it_says_what_the_app_does_without(capsys, model):
+    assert deploy.install_model(ModelRobot({}, {}, fail=True), model) is False
+    out = capsys.readouterr().out
+    assert f"WARNING {model.title}" in out and model.without in out
+    assert deploy.install_model(ModelRobot({}, {**model.sha256, "tokens.txt": "1" * 64}), model) is False
+    out = capsys.readouterr().out
+    assert "tokens.txt" in out and model.without in out
 
 
-def test_kws_from_checks_the_local_files_then_copies_them_over_ssh(tmp_path, monkeypatch):
+def test_kws_from_checks_the_local_files_then_copies_them_over_ssh(tmp_path):
     import hashlib
 
     digests = {}
-    for name in deploy.KWS_FILES:
+    for name in deploy.KWS.files:
         (tmp_path / name).write_bytes(name.encode())
         digests[name] = hashlib.sha256(name.encode()).hexdigest()
-    monkeypatch.setattr(deploy, "KWS_SHA256", digests)
-    robot = KwsRobot({}, dict(digests))
-    assert deploy.install_kws(robot, str(tmp_path)) is True
+    model = deploy.KWS._replace(sha256=digests)
+    robot = ModelRobot({}, dict(digests))
+    assert deploy.install_model(robot, model, str(tmp_path)) is True
     remote = "/home/pollen/.medcare_reachy/models/stt/kws/"
     assert robot.puts[:2] == [remote + "encoder.int8.onnx.part",
                               f"{remote}encoder.int8.onnx.part -> {remote}encoder.int8.onnx"]
     assert not any("curl" in command for command in robot.commands)
     (tmp_path / "tokens.txt").write_bytes(b"other")
-    with pytest.raises(SystemExit, match="tokens.txt is not the pinned file"):
-        deploy.local_kws(tmp_path)
+    with pytest.raises(SystemExit, match="--kws-from .*tokens.txt is not the pinned file"):
+        deploy.local_files(model, tmp_path)
 
 
-# ── main() wires the spotter's step in: the --kws-from check first, install_kws after the voice model ────
-class Spotted(Exception):
-    """main() reached install_kws."""
+# ── main() wires the models in: the local folders' check first, both installs after the voice model ────
+class Installed(Exception):
+    """main() has installed both models."""
 
 
-def test_main_installs_the_spotter_after_the_voice_model_with_the_kws_from_folder(monkeypatch, tmp_path):
-    robot, main = run_deploy(monkeypatch, "", "--kws-from", str(tmp_path))
+def test_main_installs_both_models_after_the_voice_model_and_before_the_clips(monkeypatch, tmp_path):
+    robot, main = run_deploy(monkeypatch, "", "--kws-from", str(tmp_path / "kws"), "--speech-from", str(tmp_path / "sv"))
     robot.open_sftp = lambda: type("Sftp", (), {"close": lambda self: None})()
-    monkeypatch.setattr(deploy, "local_kws", lambda folder: {})
+    monkeypatch.setattr(deploy, "local_files", lambda model, folder: {})
     monkeypatch.setattr(deploy, "prepare_clips", lambda sftp, manifest: {"clips": []})
     monkeypatch.setattr(deploy, "upload_package", lambda client: 0)
     calls = []
 
-    def install_kws(client, kws_from=None):
-        calls.append((client, kws_from))
-        raise Spotted()
+    def install_model(client, model, local=None):
+        calls.append((client, model, local))
+        if len(calls) == 2:
+            raise Installed()
 
-    monkeypatch.setattr(deploy, "install_kws", install_kws)
-    with pytest.raises(Spotted):
+    monkeypatch.setattr(deploy, "install_model", install_model)
+    with pytest.raises(Installed):
         main()
-    assert calls == [(robot, str(tmp_path))]
+    assert calls == [(robot, deploy.KWS, str(tmp_path / "kws")), (robot, deploy.SPEECH, str(tmp_path / "sv"))]
     assert "silero_vad.onnx" in robot.commands[-1]   # the voice model's step ran just before
 
 
-def test_a_wrong_kws_from_folder_stops_the_deploy_before_it_connects(monkeypatch, tmp_path):
-    robot, main = run_deploy(monkeypatch, "", "--kws-from", str(tmp_path))
-    with pytest.raises(SystemExit, match="--kws-from"):
+@pytest.mark.parametrize("option", ["--kws-from", "--speech-from"])
+def test_a_wrong_local_folder_stops_the_deploy_before_it_connects(monkeypatch, tmp_path, option):
+    robot, main = run_deploy(monkeypatch, "", option, str(tmp_path))
+    with pytest.raises(SystemExit, match=option):
         main()
     assert robot.commands == []
+
+
+@pytest.mark.parametrize("status, result", [
+    ('{"state": "running", "task_id": null, "slot_state": null}', 0),
+    ('{"state": "running", "task_id": "t-1", "slot_state": "WATCHING"}', 1)])
+def test_speech_model_installs_those_files_and_nothing_else(monkeypatch, status, result):
+    """scripts/install.sh does not bring them: this switch does, on an idle robot, without touching the app."""
+    robot, main = run_deploy(monkeypatch, status, "--speech-model")
+    calls = []
+    monkeypatch.setattr(deploy, "install_model", lambda client, model, local=None: calls.append(model) or True)
+    assert main() == result
+    assert robot.commands == ["curl -s -m 10 localhost:8042/api/status || true"]
+    assert calls == ([deploy.SPEECH] if result == 0 else [])
 
 
 def test_a_sherpa_onnx_still_old_after_the_install_stops_the_deploy(monkeypatch, capsys):

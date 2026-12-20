@@ -202,7 +202,7 @@ async def default_bridge(reachy_mini, settings: dict, models_dir: Path, on_runne
     voice.start()
     speaker = Speaker(robot, matcha=MATCHA_VOICE)
     speaker.preload()
-    log.info("[STARTUP] voice: %s; 'I finished' listener (Whisper + silero VAD) %s",
+    log.info("[STARTUP] voice: %s; 'I finished' listener (its recogniser gets a line of its own, stt.py) %s",
              "Matcha removed: Reachy speaks only in the live voice (the server's copies and sentence clips)"
              if not MATCHA_VOICE else "check-in voice (Matcha-TTS) "
              + ("on" if speaker.available else "off (model files missing; see the warning above)"),
@@ -218,7 +218,7 @@ async def default_bridge(reachy_mini, settings: dict, models_dir: Path, on_runne
             clips.lines = lines   # every clip plays its kept copy in the live voice first, else the manifest WAV
             lines.refresh(LINE_IDS)   # the live voice's copies of Reachy's lines, brought up to date in the background
             log.info("[STARTUP] lines: the live voice's copies of Reachy's lines are kept in %s", lines.dir)
-            # 「我吃完了」: each segment goes to the server's speech-to-text first, the local Whisper when that fails
+            # 「我吃完了」: each segment goes to the server's speech-to-text first, the robot's recogniser when that fails
             voice.cloud_stt = server_stt(app, asyncio.get_running_loop())
             follow, chat_follow = face_follower(robot, settings), chat_follower(robot, settings)
             log.info("[STARTUP] face following (independent of checkin_gestures): while a dose is watched %s; in a chat %s",
@@ -499,6 +499,8 @@ class BridgeService:
                 "vision_fps": round(runner.stream.vision_fps(), 1),
                 "emotion": getattr(runner.stream, "emotion_status", lambda: None)(),
                 "missing_clips": runner.clips.missing_count,
+                # which model turns speech into text on the robot (stt.py), and why it is not SenseVoice
+                "speech_to_text": getattr(getattr(runner, "voice", None), "stt_status", lambda: None)(),
                 "slot_state": getattr(slot, "state", None) if slot else None,
                 "task_id": slot.task.get("task_id") if slot else None,
                 "server": server,   # robot_reachable is the robot daemon; this is the MedAiCarePlus server

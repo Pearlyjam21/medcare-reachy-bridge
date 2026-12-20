@@ -60,3 +60,13 @@ transducer for open-vocabulary keyword spotting (pinyin and ARPAbet tokens). Lic
 Apache-2.0; the release states no separate model licence (open, as on the server). Developed in China (the k2-fsa /
 Next-gen Kaldi team): the user approved it for name spotting on 15 Nov 2026 and for spotting on the robot on 16 Nov
 2026 (the wake call).
+
+## The robot's speech-to-text: SenseVoice (19 Dec 2026)
+
+Not in the package either (230 MB): `tools/deploy_to_robot.py --speech-model` puts `model.int8.onnx` and `tokens.txt` in
+`~/.medcare_reachy/models/stt/sensevoice`, from a local folder (`--speech-from`, the server's
+`models/attention/sensevoice` holds the same files) or from the k2-fsa/sherpa-onnx release `asr-models`,
+`sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17.tar.bz2`. Pinned by the server's SHA-256 (`bridge/stt.py`
+`SENSEVOICE_SHA256`, the deploy's `SPEECH`). Without them the app uses Whisper Base. SenseVoice-Small, FunAudioLLM /
+Tongyi Lab, Alibaba Group, converted from FunAudioLLM/SenseVoiceSmall; FunASR Model Open Source License v1.1: free use,
+this attribution and the model's name must be kept. Developed in China: the user allowed such models on 9 Dec 2026.

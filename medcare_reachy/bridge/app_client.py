@@ -14,8 +14,8 @@ DEFAULT_TIMEOUT = 10.0
 METRICS_TIMEOUT = 3.0   # timings only: never keep a conversation waiting on them
 FAMILY_ANSWER_TIMEOUT = 5.0   # one poll for family's answer: the robot asks again 3 s later
 SPEECH_CLIP_TIMEOUT = 5.0     # a sentence in the live voice: Matcha says it after this long (the server waits 8 s)
-STT_TIMEOUT = 8.0             # the 「我吃完了」 listener's segment as text from the server: local Whisper after this long
-STT_BACKOFF_SECONDS = 60.0    # ... and after a timeout or no connection, the local Whisper at once for this long
+STT_TIMEOUT = 8.0             # the 「我吃完了」 listener's segment as text from the server: the robot's own after this
+STT_BACKOFF_SECONDS = 60.0    # ... and after a timeout or no connection, the robot's own at once for this long
 WAKE_CONNECT_TIMEOUT = 5.0    # the wake call's utterance (bridge/wake.py): connecting to the server at most this long,
 WAKE_READ_TIMEOUT = 10.0      # ... and its answer (SenseVoice on the server: ~0.3 s) at most this long, then a retry
 LIVE_PATH = "/api/device/conversations/live"   # the live chat's WebSocket (bridge/live.py)
@@ -262,8 +262,8 @@ class AppClient:
         speech-to-text (POST /api/device/stt, CONTRACT2 of 19 Oct 2026): the transcript ("" when nothing was said), or
         None on any failure (404 no_cloud_stt: no live voice target or no current microphone consent; 413 or 422: too
         long or too short; 502 stt_failed; no answer within STT_TIMEOUT in all; no network): the listener then decodes
-        it with its local Whisper (voice.DoneListener). After a timeout or no connection it answers None at once for
-        STT_BACKOFF_SECONDS (one WARNING), so a slow cloud does not cost each segment STT_TIMEOUT before Whisper; a
+        it on the robot (voice.DoneListener). After a timeout or no connection it answers None at once for
+        STT_BACKOFF_SECONDS (one WARNING), so a slow cloud does not cost each segment STT_TIMEOUT first; a
         quick refusal (404, 502) is asked again at the next segment. Never raises and never starts an outage; the
         audio and the words are never logged."""
         if self._clock() < self._stt_skip_until:
@@ -276,7 +276,7 @@ class AppClient:
             body = response.json() if response.status_code == 200 else None
         except (httpx.TimeoutException, httpx.NetworkError, asyncio.TimeoutError) as error:
             self._stt_skip_until = self._clock() + STT_BACKOFF_SECONDS
-            log.warning("the server's speech-to-text did not answer (%s); the local Whisper decodes for %.0f s",
+            log.warning("the server's speech-to-text did not answer (%s); the robot decodes by itself for %.0f s",
                         type(error).__name__, STT_BACKOFF_SECONDS)
             return None
         except (httpx.HTTPError, ValueError):

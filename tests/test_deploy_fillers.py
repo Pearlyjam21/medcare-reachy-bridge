@@ -69,7 +69,7 @@ def test_an_unrecognised_phrase_counts_as_not_written():
 # ── the render script itself, on a fake voice and recogniser ─────────────
 
 def run_render(tmp_path, monkeypatch, job_clips, heard):
-    """Runs RENDER as the robot would, with Matcha and Whisper replaced: `heard[(text, speed)]` is what the
+    """Runs RENDER as the robot would, with Matcha and the app's recogniser (bridge/stt.py) replaced: `heard[(text, speed)]` is what the
     recogniser writes for that render. Returns (printed output, clips folder, speeds tried per text)."""
     tried = []
     fake = types.ModuleType("sherpa_onnx")
@@ -87,19 +87,18 @@ def run_render(tmp_path, monkeypatch, job_clips, heard):
             samples = np.concatenate([np.zeros(1000), np.full(int(2205 * speed), 0.3)]).astype(np.float32)
             return types.SimpleNamespace(samples=samples, sample_rate=22050)
 
-    class WhisperModel:
-        def __init__(self, *args, **kwargs):
-            pass
+    def load_recognizer(models_dir, language):
+        assert (models_dir, language) == (tmp_path / ".medcare_reachy" / "models" / "stt", "zh-TW")
 
-        def transcribe(self, path, **kwargs):
-            return iter([types.SimpleNamespace(text=heard[tried[-1]])]), None
+        def recognizer(samples):
+            assert samples.dtype == np.float32 and len(samples) < 2500   # 16 kHz (3,425 or fewer came at 22,050)
+            return heard[tried[-1]]
+        return recognizer
 
     fake.OfflineTtsConfig = fake.OfflineTtsModelConfig = fake.OfflineTtsMatchaModelConfig = Config
     fake.OfflineTts = Tts
     monkeypatch.setitem(sys.modules, "sherpa_onnx", fake)
-    fake_whisper = types.ModuleType("faster_whisper")
-    fake_whisper.WhisperModel = WhisperModel
-    monkeypatch.setitem(sys.modules, "faster_whisper", fake_whisper)
+    monkeypatch.setattr("medcare_reachy.bridge.stt.load_recognizer", load_recognizer)
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
     job_path = tmp_path / "job.json"
     job_path.write_text(json.dumps({"rendered": {"thanks": "謝謝您！"}, "clips": job_clips}, ensure_ascii=False),

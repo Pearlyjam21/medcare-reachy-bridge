@@ -13,9 +13,10 @@ and settings restart would cut the slot short. --force deploys anyway.
 
 Voice clips: every zh-TW clip whose WAV is missing on the robot, or was rendered from other words than the
 manifest has now, is rendered again with Matcha-TTS on the robot (~/.medcare_reachy/clips/zh-TW/rendered.json
-records what each WAV says). The deploy stops when a planned clip was not written, and when any manifest clip has no
-WAV on the robot afterwards; a clip Whisper does not hear exactly as written is kept with a warning to listen to
-it. The check-in's 「嗯」 (ack) and thinking phrases (manifest "variants") are kept only when Whisper hears them as
+records what each WAV says). Each is read back with the robot's own speech-to-text (the app's bridge/stt.py, so what is
+checked here is what the app will hear). The deploy stops when a planned clip was not written, and when any manifest clip
+has no WAV on the robot afterwards; a clip not heard exactly as written is kept with a warning to listen to
+it. The check-in's 「嗯」 (ack) and thinking phrases (manifest "variants") are kept only when they are heard as
 words the app recognises as its own echo; otherwise they are not written and the deploy fails.
 
 Camera: Reachy Mini's daemon (reachy_mini 1.11) shares the camera with apps at IPC_FPS = 10 frames per second,
@@ -33,6 +34,14 @@ The wake call's spotter (robot app 0.18.6, bridge/wake.py): its four model files
 the robot and only those four files are unpacked from it by the apps venv's Python (no bzip2 program needed), or, with
 --kws-from DIR (e.g. the server's models/attention/kws), the files there are checked and copied over
 this SSH connection. A spotter that cannot be installed leaves the wake call off (a WARNING); the deploy goes on.
+
+The robot's speech-to-text (bridge/stt.py): SenseVoice's two files, 230 MB, go to ~/.medcare_reachy/models/stt/sensevoice
+in the same way (--speech-from DIR: e.g. the server's models/attention/sensevoice). Without them the app uses Whisper
+Base, about 12 s a sentence. scripts/install.sh does not bring them, so they have their own switch:
+
+    python tools/deploy_to_robot.py --speech-model --speech-from C:/medcareai/MedAiCarePlus/models/attention/sensevoice
+
+copies only these files and checks them; the app uses them from its next start.
 """
 
 import argparse
@@ -43,6 +52,7 @@ import posixpath
 import sys
 import time
 from pathlib import Path
+from typing import NamedTuple
 
 ROOT = Path(__file__).resolve().parent.parent
 PACKAGE = ROOT / "medcare_reachy"
@@ -60,23 +70,45 @@ SHERPA_MIN = (1, 12)
 # What --install-sherpa-onnx installs: never past the 2.0 series the spotter and the voice detector were checked on
 # (2.0.1, the server image); an installation already there is only checked against SHERPA_MIN
 SHERPA_REQUIREMENT = "sherpa-onnx>=1.12,<2.1"
-# The wake call's spotter (bridge/wake.py KWS_DIR, MODEL_SHA256; the server's models/attention/SOURCE.md)
-KWS_URL = ("https://github.com/k2-fsa/sherpa-onnx/releases/download/kws-models/"
-           "sherpa-onnx-kws-zipformer-zh-en-3M-2025-12-20.tar.bz2")
-KWS_ARCHIVE_DIR = "sherpa-onnx-kws-zipformer-zh-en-3M-2025-12-20"
-KWS_DIR = ".medcare_reachy/models/stt/kws"    # under the robot user's home, next to silero_vad.onnx
-KWS_FILES = {   # the name the app reads -> the release's name
-    "encoder.int8.onnx": "encoder-epoch-13-avg-2-chunk-16-left-64.int8.onnx",
-    "decoder.onnx": "decoder-epoch-13-avg-2-chunk-16-left-64.onnx",
-    "joiner.int8.onnx": "joiner-epoch-13-avg-2-chunk-16-left-64.int8.onnx",
-    "tokens.txt": "tokens.txt",
-}
-KWS_SHA256 = {   # bridge/wake.py MODEL_SHA256 (a test keeps them equal; this tool runs without the package)
-    "encoder.int8.onnx": "408bbd740838c42d5bf6d1c5b80b3c88b616c7860b92d980328b5b068c76ae48",
-    "decoder.onnx": "63a22dd60f40fff082ac3e09afa507f6787da36df76ded2fbe145fa233e22c21",
-    "joiner.int8.onnx": "190d4067b4cc20b72a42a1916e69d92052000fb7051a427ebb1bc72a69207dc1",
-    "tokens.txt": "2d3f32311f9b692b964da3c90e830258d3e78e013cb0c992dbfb15cd5a1a71b0",
-}
+
+
+class Model(NamedTuple):
+    """Model files the app reads from the robot user's home, outside its package (the server's
+    models/attention/SOURCE.md says where each came from)."""
+    title: str       # what they are for
+    folder: str      # under the robot user's home
+    files: dict      # the name the app reads -> the release's name
+    sha256: dict     # the app's own pins (a test keeps them equal; this tool runs without the package)
+    url: str         # the release; its files are in a folder named like the archive
+    option: str      # the switch that names a local folder to copy them from
+    without: str     # what the app does without them
+
+    @property
+    def archive_dir(self) -> str:
+        return self.url.rsplit("/", 1)[1].removesuffix(".tar.bz2")
+
+
+KWS = Model(   # the wake call's spotter: bridge/wake.py KWS_DIR, MODEL_SHA256
+    title="wake call", folder=".medcare_reachy/models/stt/kws",
+    files={"encoder.int8.onnx": "encoder-epoch-13-avg-2-chunk-16-left-64.int8.onnx",
+           "decoder.onnx": "decoder-epoch-13-avg-2-chunk-16-left-64.onnx",
+           "joiner.int8.onnx": "joiner-epoch-13-avg-2-chunk-16-left-64.int8.onnx",
+           "tokens.txt": "tokens.txt"},
+    sha256={"encoder.int8.onnx": "408bbd740838c42d5bf6d1c5b80b3c88b616c7860b92d980328b5b068c76ae48",
+            "decoder.onnx": "63a22dd60f40fff082ac3e09afa507f6787da36df76ded2fbe145fa233e22c21",
+            "joiner.int8.onnx": "190d4067b4cc20b72a42a1916e69d92052000fb7051a427ebb1bc72a69207dc1",
+            "tokens.txt": "2d3f32311f9b692b964da3c90e830258d3e78e013cb0c992dbfb15cd5a1a71b0"},
+    url=("https://github.com/k2-fsa/sherpa-onnx/releases/download/kws-models/"
+         "sherpa-onnx-kws-zipformer-zh-en-3M-2025-12-20.tar.bz2"),
+    option="--kws-from", without="the wake call stays off")
+SPEECH = Model(   # the robot's speech-to-text: bridge/stt.py SENSEVOICE_DIR, SENSEVOICE_SHA256
+    title="speech-to-text", folder=".medcare_reachy/models/stt/sensevoice",
+    files={"model.int8.onnx": "model.int8.onnx", "tokens.txt": "tokens.txt"},
+    sha256={"model.int8.onnx": "c71f0ce00bec95b07744e116345e33d8cbbe08cef896382cf907bf4b51a2cd51",
+            "tokens.txt": "f449eb28dc567533d7fa59be34e2abca8784f771850c78a47fb731a31429a1dc"},
+    url=("https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/"
+         "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17.tar.bz2"),
+    option="--speech-from", without="the app uses Whisper Base, about 12 s a sentence")
 
 # The Matcha zh-baker voice reads Simplified Chinese. For each zh-TW clip: the manifest text it was written for,
 # and the words the voice is given. tests/test_deploy_tool.py fails when the manifest changes without this table.
@@ -104,14 +136,14 @@ SPOKEN = {
     "thinking_2": ("讓我想一想喔。", "让我想一想哦。"),
     "thinking_3": ("我想想看喔。", "我想想看哦。"),
 }
-# Speeds a clip is rendered at, best first (the first Whisper hears word for word is kept). Prompts are slow for
+# Speeds a clip is rendered at, best first (the first that is heard word for word is kept). Prompts are slow for
 # older listeners; the thinking phrases carry no information and are said at the voice's own pace (about 1.1-1.3 s on
 # the laptop with the robot's model files; at 0.85 they take 1.4-1.5 s).
 DEFAULT_SPEEDS = (0.85, 0.8, 0.9)
 RENDER_SPEEDS = {"thinking_1": (1.0, 1.1, 0.9), "thinking_2": (1.0, 1.1, 0.9), "thinking_3": (1.0, 1.1, 0.9)}
 
 # Runs on the robot, after the upload: renders the clips listed in the job file, checks each by reading it back with
-# Whisper (a few speeds; the best match is kept), and records what every WAV says. A check-in acknowledgement
+# the app's own speech-to-text (a few speeds; the best match is kept), and records what every WAV says. An acknowledgement
 # ("filler") is kept only as heard so that the app recognises its echo (voice.without_filler of the package just
 # uploaded); when no speed gives that, it is not written ("unrecognised"), so it is never played and the deploy fails.
 RENDER = r'''
@@ -142,7 +174,8 @@ def save_stamp():
 
 if job["clips"]:
     import sherpa_onnx
-    from faster_whisper import WhisperModel
+    from medcare_reachy.bridge.stt import load_recognizer
+    from medcare_reachy.bridge.voice import to_mono_16k
 
     if any(clip.get("filler") for clip in job["clips"]):
         from medcare_reachy.bridge.voice import without_filler
@@ -153,24 +186,14 @@ if job["clips"]:
             acoustic_model=str(T / "model-steps-3.onnx"), vocoder=str(M / "tts" / "vocos-22khz-univ.onnx"),
             lexicon=str(T / "lexicon.txt"), tokens=str(T / "tokens.txt")), num_threads=2),
         rule_fsts=fsts, max_num_sentences=1))
-    asr = WhisperModel("base", device="cpu", compute_type="int8", cpu_threads=2,
-                       download_root=str(M / "stt" / "whisper"))
+    asr = load_recognizer(M / "stt", "zh-TW")
     for clip in job["clips"]:
         want = "".join(ch for ch in clip["text"] if ch.isalnum())
         best = None
         for speed in clip.get("speeds") or (0.85, 0.8, 0.9):
             audio = tts.generate(clip["text"], sid=0, speed=speed)
             samples = np.asarray(audio.samples, dtype=np.float32)
-            verify_wav = OUT / ".verify.wav"
-            with wave.open(str(verify_wav), "wb") as w:
-                w.setnchannels(1)
-                w.setsampwidth(2)
-                w.setframerate(audio.sample_rate)
-                w.writeframes((np.clip(samples, -1, 1) * 32767).astype("<i2").tobytes())
-            pieces, _ = asr.transcribe(str(verify_wav), language="zh", beam_size=1,
-                                       condition_on_previous_text=False)
-            heard = "".join(piece.text for piece in pieces).strip()
-            verify_wav.unlink(missing_ok=True)
+            heard = asr(to_mono_16k(samples, audio.sample_rate))
             got = "".join(ch for ch in heard if ch.isalnum())
             usable = not clip.get("filler") or without_filler(heard) == ""
             print(f"render {clip['id']} speed={speed} heard={heard!r} ok={got == want}"
@@ -257,7 +280,7 @@ def prepare_clips(sftp, manifest: dict) -> dict:
 
 
 def render_problems(output: str, job: dict) -> tuple[list, list]:
-    """From the render script's output: the clips it did not write, and those Whisper heard otherwise."""
+    """From the render script's output: the clips it did not write, and those heard otherwise."""
     wrote = {}
     for line in output.splitlines():
         parts = line.split()
@@ -372,10 +395,9 @@ def sherpa_problem(output: str) -> str | None:
     return None
 
 
-def kws_check_command() -> str:
-    """sha256sum of the spotter's files on the robot (nothing for a file that is not there)."""
-    names = " ".join(KWS_FILES)
-    return f"cd ~/{KWS_DIR} 2>/dev/null && sha256sum {names} 2>/dev/null || true"
+def check_command(model: Model) -> str:
+    """sha256sum of the model's files on the robot (nothing for a file that is not there)."""
+    return f"cd ~/{model.folder} 2>/dev/null && sha256sum {' '.join(model.files)} 2>/dev/null || true"
 
 
 def parse_sha256sum(output: str) -> dict:
@@ -388,75 +410,76 @@ def parse_sha256sum(output: str) -> dict:
     return found
 
 
-def kws_bad(found: dict) -> list:
-    """The spotter's files that are missing or not the pinned file."""
-    return [name for name, digest in KWS_SHA256.items() if found.get(name) != digest]
+def bad_files(model: Model, found: dict) -> list:
+    """The model's files that are missing or not the pinned file."""
+    return [name for name, digest in model.sha256.items() if found.get(name) != digest]
 
 
-def kws_download_command() -> str:
-    """On the robot: download the release, unpack only the four files into a temporary folder (with the apps venv's
+def download_command(model: Model) -> str:
+    """On the robot: download the release, unpack only the model's files into a temporary folder (with the apps venv's
     Python in one pass: tar -j would need a bzip2 program the image may lack), copy them under the names the app
     reads (each through a .part file), and remove the folder. It replaces only what it copies."""
-    copies = " && ".join(f"cp \"$T/{KWS_ARCHIVE_DIR}/{source}\" \"$K/{name}.part\" && mv \"$K/{name}.part\" \"$K/{name}\""
-                         for name, source in KWS_FILES.items())
+    archive = model.archive_dir
+    copies = " && ".join(f"cp \"$T/{archive}/{source}\" \"$K/{name}.part\" && mv \"$K/{name}.part\" \"$K/{name}\""
+                         for name, source in model.files.items())
     unpack = ("import sys, tarfile; want = {sys.argv[3] + '/' + n for n in sys.argv[4:]}; "
               "t = tarfile.open(sys.argv[1], 'r|bz2'); "
               "[t.extract(m, sys.argv[2], filter='data') for m in t if m.name in want]")
-    return (f"set -e; T=$(mktemp -d); trap 'rm -rf \"$T\"' EXIT; K=~/{KWS_DIR}; mkdir -p \"$K\"; "
-            f"curl -sSL --fail -o \"$T/kws.tar.bz2\" {KWS_URL}; "
-            f"{PYTHON} -c \"{unpack}\" \"$T/kws.tar.bz2\" \"$T\" {KWS_ARCHIVE_DIR} {' '.join(KWS_FILES.values())}; "
+    return (f"set -e; T=$(mktemp -d); trap 'rm -rf \"$T\"' EXIT; K=~/{model.folder}; mkdir -p \"$K\"; "
+            f"curl -sSL --fail -o \"$T/model.tar.bz2\" {model.url}; "
+            f"{PYTHON} -c \"{unpack}\" \"$T/model.tar.bz2\" \"$T\" {archive} {' '.join(model.files.values())}; "
             f"{copies}")
 
 
-def local_kws(folder) -> dict:
-    """The spotter's files in a local folder (--kws-from), each checked: {name: path}; SystemExit for one that is
-    missing or not the pinned file, before anything is copied."""
+def local_files(model: Model, folder) -> dict:
+    """The model's files in a local folder (--kws-from, --speech-from), each checked: {name: path}; SystemExit for one
+    that is missing or not the pinned file, before anything is copied."""
     import hashlib
 
     paths = {}
-    for name, expected in KWS_SHA256.items():
+    for name, expected in model.sha256.items():
         path = Path(folder) / name
         if not path.is_file():
-            raise SystemExit(f"--kws-from {folder}: no {name} there")
+            raise SystemExit(f"{model.option} {folder}: no {name} there")
         if hashlib.sha256(path.read_bytes()).hexdigest() != expected:
-            raise SystemExit(f"--kws-from {folder}: {name} is not the pinned file (SHA-256)")
+            raise SystemExit(f"{model.option} {folder}: {name} is not the pinned file (SHA-256)")
         paths[name] = path
     return paths
 
 
-def install_kws(client, kws_from=None) -> bool:
-    """The wake call's spotter files on the robot, checked by SHA-256: left alone when all four are there and right;
-    else copied from `kws_from` (checked locally first) or downloaded on the robot, then checked again. True when all
-    four are right afterwards; False (a WARNING) otherwise: the app then runs with the wake call off."""
-    bad = kws_bad(parse_sha256sum(run(client, kws_check_command())))
+def install_model(client, model: Model, local=None) -> bool:
+    """The model's files on the robot, checked by SHA-256: left alone when all are there and right; else copied from
+    the folder `local` (checked first) or downloaded on the robot, then checked again. True when all are right
+    afterwards; False (a WARNING) otherwise: the app then does without them."""
+    bad = bad_files(model, parse_sha256sum(run(client, check_command(model))))
     if not bad:
-        print("wake call: spotter model files already on the robot (SHA-256 checked)")
+        print(f"{model.title}: model files already on the robot (SHA-256 checked)")
         return True
-    print(f"wake call: installing the spotter's model files ({', '.join(bad)} missing or not the pinned files)")
+    print(f"{model.title}: installing the model files ({', '.join(bad)} missing or not the pinned files)")
     try:
-        if kws_from:
-            paths = local_kws(kws_from)
-            run(client, f"mkdir -p ~/{KWS_DIR}")
+        if local:
+            paths = local_files(model, local)
+            run(client, f"mkdir -p ~/{model.folder}")
             sftp = client.open_sftp()
             try:
                 home = sftp.normalize(".")
                 for name, path in paths.items():
-                    remote = posixpath.join(home, KWS_DIR, name)
+                    remote = posixpath.join(home, model.folder, name)
                     sftp.put(str(path), remote + ".part")
                     sftp.posix_rename(remote + ".part", remote)
             finally:
                 sftp.close()
         else:
-            run(client, kws_download_command(), timeout=600)
-    except Exception as error:   # the deploy goes on: the app runs with the wake call off
-        print(f"WARNING wake call: the spotter's model files could not be installed ({error}); the wake call stays off")
+            run(client, download_command(model), timeout=600)
+    except Exception as error:   # the deploy goes on: the app runs without them
+        print(f"WARNING {model.title}: the model files could not be installed ({error}); {model.without}")
         return False
-    bad = kws_bad(parse_sha256sum(run(client, kws_check_command())))
+    bad = bad_files(model, parse_sha256sum(run(client, check_command(model))))
     if bad:
-        print(f"WARNING wake call: {', '.join(bad)} on the robot are not the pinned files after the install; the app "
-              "turns the wake call off")
+        print(f"WARNING {model.title}: {', '.join(bad)} on the robot are not the pinned files after the install; "
+              f"{model.without}")
         return False
-    print("wake call: spotter model files installed and SHA-256 checked")
+    print(f"{model.title}: model files installed and SHA-256 checked")
     return True
 
 
@@ -500,9 +523,16 @@ def main() -> int:
     parser.add_argument("--kws-from", metavar="DIR",
                         help="copy the wake call's spotter files from this local folder (checked by SHA-256) instead "
                              "of downloading the release on the robot")
+    parser.add_argument("--speech-from", metavar="DIR",
+                        help="copy the speech-to-text model's files from this local folder (checked by SHA-256) instead "
+                             "of downloading the release on the robot")
+    parser.add_argument("--speech-model", action="store_true",
+                        help="only install the speech-to-text model's files (230 MB); nothing else on the robot changes "
+                             "and the app is not restarted")
     args = parser.parse_args()
-    if args.kws_from:
-        local_kws(args.kws_from)   # a wrong folder stops here, before anything on the robot changes
+    for model, folder in ((KWS, args.kws_from), (SPEECH, args.speech_from)):
+        if folder:
+            local_files(model, folder)   # a wrong folder stops here, before anything on the robot changes
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")   # the clip check prints Chinese
     manifest = json.loads(MANIFEST.read_text(encoding="utf-8"))
     password = os.environ.get("REACHY_SSH_PASSWORD") or getpass.getpass(f"SSH password for {args.user}@{args.host}: ")
@@ -519,6 +549,8 @@ def main() -> int:
             return 1
         if busy:
             print(f"WARNING --force: {busy}.")
+        if args.speech_model:
+            return 0 if install_model(client, SPEECH, args.speech_from) else 1
         old_sherpa = sherpa_problem(run(client, sherpa_version_command()))
         if old_sherpa and not args.install_sherpa_onnx:
             print(f"not deployed: {old_sherpa}.")
@@ -559,12 +591,13 @@ def main() -> int:
                     f"([ -s silero_vad.onnx ] || curl -sSL -o silero_vad.onnx {VAD_URL}) && ls -la silero_vad.onnx")
         print("voice activity model ready")
 
-        install_kws(client, args.kws_from)   # the wake call's spotter (0.18.6); off with a WARNING when it fails
+        install_model(client, KWS, args.kws_from)         # a WARNING when it fails: the app runs without
+        install_model(client, SPEECH, args.speech_from)   # before the clips, which are read back with it
 
         run(client, f"{PYTHON} -c 'from pathlib import Path; from faster_whisper import WhisperModel; "
                     "WhisperModel(\"base\", device=\"cpu\", compute_type=\"int8\", cpu_threads=2, "
                     "download_root=str(Path.home() / \".medcare_reachy/models/stt/whisper\"))'", timeout=900)
-        print("Whisper Base downloaded from Hugging Face")
+        print("Whisper Base (the speech-to-text fallback) downloaded from Hugging Face")
 
         print("clips to render:", ", ".join(stale) or "none")
         sftp = client.open_sftp()
@@ -584,13 +617,13 @@ def main() -> int:
             print(f"rendering the clips failed ({', '.join(missing) or 'see above'} not written): those keep their "
                   "old WAVs, and the next deploy renders them again")
             if unrecognised(output):
-                print(f"ERROR clips: {', '.join(unrecognised(output))} came back from Whisper as words the app "
+                print(f"ERROR clips: {', '.join(unrecognised(output))} came back from speech-to-text as words the app "
                       "would not recognise as Reachy's own echo (voice.without_filler), so they were not written and "
-                      "are never played. Add what Whisper heard (above) to THINKING_PHRASES/_SOUND_ALIKES in "
+                      "are never played. Add what was heard (above) to THINKING_PHRASES/_SOUND_ALIKES in "
                       "voice.py, or change the phrase.")
             return 1
         if misheard:
-            print(f"WARNING clips: Whisper did not hear {', '.join(misheard)} exactly as written (the closest of "
+            print(f"WARNING clips: {', '.join(misheard)} not heard exactly as written (the closest of "
                   "three speeds was kept). Listen to them on the robot before relying on them.")
         sftp = client.open_sftp()
         try:
