@@ -23,10 +23,12 @@ import org.json.JSONObject;
  * sends what to say and show. Off the screen everything stops: no picture, no sound, no link.
  */
 public final class MainActivity extends Activity implements Link.Events, Body.Touch {
-    static final String TAG = "MedCareKebbi", VERSION = "0.4.0";
-    private static final long TOUCH_GAP_MS = 700, LONGEST_PAT_MS = 20_000;
+    static final String TAG = "MedCareKebbi", VERSION = "0.12.0";
+    private static final long TOUCH_GAP_MS = 700, LONGEST_PAT_MS = 20_000,
+            WORDS_MS = 6000;   // the subtitles stay this long after the last of them, and after her last sound
     private static final String[] NEEDED = {Manifest.permission.CAMERA, Manifest.permission.RECORD_AUDIO};
 
+    private Profile profile;   // the robot's body: assets/device.json (build.ps1 -Device)
     private FaceView face;
     private Dashboard dashboard;
     private Button dashboardButton;
@@ -37,21 +39,25 @@ public final class MainActivity extends Activity implements Link.Events, Body.To
     private Body body;
     private Mover mover;
     private JSONArray emotions;
+    private final Runnable wordsOver = this::wordsOver;
+    private boolean started;    // since the app came to the front: whether somebody is logged in was looked up
     private boolean medicine;   // a dose is being given: a touch shows on her face and moves nothing
-    private long touchedAt;
+    private long touchedAt, wordsAt;
+    private String caption = "", words = "";   // the status line, and the newest subtitle ("": none shown)
 
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         try {
-            face = new FaceView(this, new JSONObject(asset("faces.json")));
+            profile = new Profile(new JSONObject(asset("device.json")));
+            face = new FaceView(this, new JSONObject(asset("faces.json")), profile);
             emotions = new JSONArray(asset("emotions.json"));
         } catch (JSONException | IOException broken) {
-            throw new IllegalStateException(broken);   // the APK was built wrong: build.ps1 puts both in
+            throw new IllegalStateException(broken);   // the APK was built wrong: build.ps1 puts all three in
         }
         dashboard = new Dashboard(this, free -> { if (eye == null || link == null) free.run(); else eye.lend(free); },
                 () -> link);
-        dashboardButton = Dashboard.button(this, "今日用藥", () -> dashboard.open(setting("link.host")));
+        dashboardButton = Dashboard.button(this, "今日用藥", () -> dashboard.open(setting("link.host"), setting("link.web")));
         FrameLayout screen = new FrameLayout(this);
         screen.addView(face);
         FrameLayout.LayoutParams corner = new FrameLayout.LayoutParams(170, 64, Gravity.TOP | Gravity.END);
@@ -80,17 +86,18 @@ public final class MainActivity extends Activity implements Link.Events, Body.To
             return;
         }
         voice = new Voice();
-        link = new Link(key, setting("link.host"), this);
+        link = new Link(key, setting("link.host"), profile.id, this);
         Link mine = link;
-        eye = new Eye(this, mine::sendFrame);
-        ear = new Ear(mine::sendSound);
-        body = new Body(getApplicationContext(), this);
+        eye = new Eye(this, mine::sendFrame, profile);
+        ear = new Ear(mine::sendSound, profile);
+        body = new Body(getApplicationContext(), this, profile);
         try {
-            mover = new Mover(emotions, body);
+            mover = new Mover(emotions, body, profile);
         } catch (JSONException broken) {
             throw new IllegalStateException(broken);
         }
         face.use(voice, mover);
+        started = false;
         link.start();
     }
 
@@ -134,6 +141,8 @@ public final class MainActivity extends Activity implements Link.Events, Body.To
             if (link == null) return;   // left the screen meanwhile
             face.linked(true);
             eye.open();
+            if (!started && !setting("link.host").isEmpty()) dashboard.start(setting("link.host"), setting("link.web"));
+            started = true;
         });
     }
 
@@ -163,15 +172,27 @@ public final class MainActivity extends Activity implements Link.Events, Body.To
         switch (m.optString("type")) {
             case "look":
                 face.look("awake".equals(m.optString("eyes")), word(m, "mode"), word(m, "mood"), word(m, "caption"));
-                dashboard.say(word(m, "caption"));
+                caption = word(m, "caption");
+                if (words.isEmpty()) dashboard.say(caption);
                 medicine = m.optBoolean("medicine");   // her face and nothing else while a dose is given
-                dashboard.visit = m.optBoolean("visit");
+                dashboard.visit(m.optBoolean("visit"));
                 mover.still(m.optBoolean("still"));
+                mover.armsDown(m.optBoolean("arms_down"));
                 if (medicine) dashboard.shut();
                 dashboardButton.setVisibility(medicine || setting("link.host").isEmpty() ? View.GONE : View.VISIBLE);
                 break;
+            case "words":
+                subtitles(m.optString("hers"), m.optString("yours"));
+                break;
+            case "page":
+                if (!medicine) dashboard.go(setting("link.host"), setting("link.web"), m.optString("go"), m.optInt("account"));
+                break;
             case "mic":
                 if (m.optBoolean("on") && link.isUp()) ear.open(); else ear.shut();
+                break;
+            case "eyes":
+                JSONArray at = m.optJSONArray("at");   // null: nobody to look at
+                face.eyes(at == null ? null : new float[] {(float) at.optDouble(0, 0), (float) at.optDouble(1, 0)});
                 break;
             case "neck":
                 body.turn(m.optDouble("yaw", 0), m.optDouble("pitch", 0), m.optDouble("speed", 20), !mover.hasNeck());
@@ -180,6 +201,11 @@ public final class MainActivity extends Activity implements Link.Events, Body.To
                 Link mine = link;
                 String id = m.optString("id");
                 mover.trying(m.optBoolean("trying"));
+                try {
+                    if (m.has("as")) mover.learn(m.getJSONObject("as"));   // one being tuned
+                } catch (JSONException bad) {
+                    Log.w(TAG, "not an emotion: " + bad);
+                }
                 mover.play(id, m.optBoolean("neck"), 0, () -> mine.sendJson("play_end", "id", id));
                 break;
             case "base":
@@ -199,6 +225,22 @@ public final class MainActivity extends Activity implements Link.Events, Body.To
         }
     }
 
+    /** What she says and what she heard, until WORDS_MS of quiet; then the status line is back. */
+    private void subtitles(String hers, String yours) {
+        words = hers.isEmpty() ? yours : hers;
+        wordsAt = android.os.SystemClock.uptimeMillis();
+        face.words(hers, yours);
+        dashboard.say(words.isEmpty() ? caption : words);
+        face.removeCallbacks(wordsOver);
+        if (!words.isEmpty()) face.postDelayed(wordsOver, WORDS_MS);
+    }
+
+    private void wordsOver() {
+        long left = Math.max(wordsAt, voice == null ? 0 : voice.soundAt) + WORDS_MS - android.os.SystemClock.uptimeMillis();
+        if (left > 0) face.postDelayed(wordsOver, left);
+        else subtitles("", "");
+    }
+
     // ── somebody touches her ──
     @Override public void tapped(int where) {
         tell(where, "tap");
@@ -215,6 +257,8 @@ public final class MainActivity extends Activity implements Link.Events, Body.To
 
     /** A hand that stays on her head: she sways until it goes. */
     @Override public void held(int where) {
+        if (where == HEAD && body.motionStop()) return;   // the way to stop her arms for somebody beside her
+        if (where == HEAD && mover.playing("dance")) { mover.stop(); return; }
         tell(where, "hold");
         if (link == null || medicine || where != HEAD) return;
         react("melt", 0);

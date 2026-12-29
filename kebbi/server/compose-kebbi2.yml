@@ -1,0 +1,42 @@
+# 小慈's program for the Kebbi 2 (Kebbi Air), beside MedCare on the same server. Its own project: MedCare's compose files and its
+# nightly update never touch it. Kebbi reaches it over Tailscale, which runs in a container with a network of its own,
+# so nothing else on this shared computer can be reached that way. No port is published.
+name: medcare-kebbi2
+
+services:
+  tailscale:
+    image: tailscale/tailscale:v1.106.6
+    hostname: xiaoci-server-2
+    restart: unless-stopped
+    init: true
+    # The daemon itself, not the image's own start script: that one gives up after 60 s without a sign-in or without
+    # internet, and its restart would leave 小慈's program without a network. Sign in once (README):
+    #   docker compose exec tailscale tailscale up --hostname=xiaoci-server-2 --accept-dns=false
+    entrypoint: ["tailscaled", "--state=/var/lib/tailscale/tailscaled.state", "--socket=/var/run/tailscale/tailscaled.sock"]
+    cap_add: [NET_ADMIN]
+    devices: ["/dev/net/tun:/dev/net/tun"]
+    volumes: ["./tailscale:/var/lib/tailscale"]
+    networks: [medcare]
+
+  xiaoci:
+    image: medcare-kebbi3   # the same program as the Kebbi 3's (~/medcare-kebbi3 builds it), with the Kebbi Air's body
+    environment: {MEDCARE_KEBBI_DEVICE: kebbi-air}
+    command: ["python", "-m", "host", "--still"]   # no motor moves until the user is beside it; then drop --still
+    restart: unless-stopped
+    init: true
+    network_mode: "service:tailscale"
+    depends_on:
+      tailscale: {condition: service_started, restart: true}
+    volumes: ["./home:/kebbi/home"]   # the robot key, the link key, the voice models: never in git
+    mem_limit: 3g
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8043/api/status', timeout=4)"]
+      interval: 30s
+      timeout: 6s
+      start_period: 40s
+    logging: {driver: json-file, options: {max-size: "10m", max-file: "5"}}
+
+networks:
+  medcare:
+    name: medcareai2_default
+    external: true

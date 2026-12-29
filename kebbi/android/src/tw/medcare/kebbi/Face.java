@@ -87,6 +87,7 @@ final class Face {
         want = faces.optJSONObject(face);
     }
 
+    /** Where the irises are: right and down on the screen, -1 to 1. */
     void gaze(float x, float y) { gazeX = x; gazeY = y; }
 
     /** `seconds` since the last step, `t` the running clock, `talk` how loud she speaks (0 to 1), below 0 when silent. */
@@ -379,7 +380,7 @@ final class Face {
         return new LinearGradient(from, 0, to, 0, tones, stops, Shader.TileMode.CLAMP);
     }
 
-    private static float ease(float seconds, float speed) { return 1 - (float) Math.exp(-seconds * speed); }
+    static float ease(float seconds, float speed) { return 1 - (float) Math.exp(-seconds * speed); }
 
     private static float[] mix(float[] a, float[] b, float k) {
         if (a == null) return b.clone();

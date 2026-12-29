@@ -27,6 +27,7 @@ final class Link {
     static final int PORT = 8765;
     private static final String USB = "127.0.0.1";
     private static final int CONNECT_MS = 2000, HELLO_MS = 5000, PING_MS = 2000, RETRY_MS = 1000;
+    private static final int SILENCE_MS = 6000;   // the laptop answers every ping: this long without a word, the link is dead
     private static final int MAX_MESSAGE = 2_000_000;
 
     /** All calls come on the link's own threads. */
@@ -50,10 +51,12 @@ final class Link {
     private volatile boolean closed, up;
     private volatile Socket socket;
     private final String tailscale;   // empty until install-kebbi.ps1 knows it
+    private final String device;      // the profile the APK was built with: the laptop checks it is its own
 
-    Link(byte[] key, String tailscale, Events events) {
+    Link(byte[] key, String tailscale, String device, Events events) {
         this.key = key;
         this.tailscale = tailscale;
+        this.device = device;
         this.events = events;
     }
 
@@ -124,7 +127,8 @@ final class Link {
         out.clear();
         frame.set(null);
         Sealer sealer = new Sealer(s.getOutputStream(), toHost);
-        sealer.send('J', ("{\"type\":\"hello\",\"version\":\"" + MainActivity.VERSION + "\"}").getBytes(StandardCharsets.UTF_8));
+        sealer.send('J', ("{\"type\":\"hello\",\"version\":\"" + MainActivity.VERSION + "\",\"device\":" + JSONObject.quote(device)
+                + "}").getBytes(StandardCharsets.UTF_8));
         Thread writer = new Thread(() -> write(s, sealer), "link-write");
         Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
         boolean greeted = false;
@@ -138,15 +142,17 @@ final class Link {
                 byte[] plain = cipher.doFinal(sealed);   // throws unless the laptop holds the key
                 if (!greeted) {   // the laptop proved itself: only now the camera and the microphone go out
                     greeted = true;
-                    s.setSoTimeout(0);
-                    s.setKeepAlive(true);
+                    s.setSoTimeout(SILENCE_MS);
                     up = true;
                     writer.start();
                     events.onUp(host);
                 }
                 byte[] body = java.util.Arrays.copyOfRange(plain, 1, plain.length);
                 if (plain[0] == 'A') events.onSound(body);
-                else if (plain[0] == 'J') events.onMessage(new JSONObject(new String(body, StandardCharsets.UTF_8)));
+                else if (plain[0] == 'J') {
+                    JSONObject message = new JSONObject(new String(body, StandardCharsets.UTF_8));
+                    if (!"pong".equals(message.optString("type"))) events.onMessage(message);
+                }
             }
         } catch (org.json.JSONException e) {
             throw new IOException(e);

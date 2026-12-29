@@ -4,6 +4,7 @@ The medicine flow, the live chat and every rule stay in the robot app (host/robo
 file only turns its calls into messages for the APK and the APK's frames and sound into what the app reads.
 
 What Kebbi does differently from Reachy:
+- the eyes on the screen look at the face the chat looks at (`look_at`), also while the motors stay still;
 - the head is a neck (yaw and pitch) and stays within NECK_YAW / NECK_PITCH, inside NUWA's own ±40° / ±20°;
 - it has a face and arms: the app's gestures and recorded moves become 小慈's own emotions (design/moves.py), which the
   APK plays; it also answers a touch by itself and tells us about it (`on_touch`);
@@ -15,13 +16,16 @@ import io
 import json
 import logging
 import math
+import re
 import threading
 import time
 from pathlib import Path
 
 import numpy as np
+from zhconv import convert
 
 import host.robot_app   # noqa: F401 (finds medcare_reachy)
+from host import device
 from medcare_reachy.bridge import moves
 from medcare_reachy.bridge.gestures import GAZE_LIMITS
 from medcare_reachy.bridge.media import (LIVE_RATE, LIVE_TAIL_SECONDS, SCAN_YAWS_DEG, crop_4_3, medicine_sweep,
@@ -29,17 +33,24 @@ from medcare_reachy.bridge.media import (LIVE_RATE, LIVE_TAIL_SECONDS, SCAN_YAWS
 
 log = logging.getLogger("kebbi.robot")
 
-NECK_YAW, NECK_PITCH = 25.0, 10.0       # degrees either way; the team's clearance from the neck's hard stops
-NECK_SPEED = 30.0                       # °/s for a move that names no speed
-CAMERA_HFOV_DEG = 85.1                  # measured on a Kebbi Air, 29 Oct 2026 (the team's on-robot probe)
-TAN_H = math.tan(math.radians(CAMERA_HFOV_DEG / 2))
+# The body's values are device/<name>.json's (host/device.py). Without the neck's, it stays still: a range of 0.
+_NECK = device.value("neck.yaw"), device.value("neck.pitch"), device.value("speed.neck")
+NECK_MEASURED = None not in _NECK
+NECK_YAW, NECK_PITCH = (float(_NECK[0]), float(_NECK[1])) if NECK_MEASURED else (0.0, 0.0)   # degrees either way
+NECK_SPEED = float(_NECK[2]) if NECK_MEASURED else 0.0   # °/s for a move that names no speed
+CAMERA_HFOV_DEG = device.value("camera.hfov_deg")        # None: not measured, so no face is followed
+TAN_H = None if CAMERA_HFOV_DEG is None else math.tan(math.radians(CAMERA_HFOV_DEG / 2))
 FRAME_WAIT_SECONDS = 0.02               # get_camera_frame(): as the Reachy SDK, None when no new frame came by then
 MIC_KEEP_SECONDS = 2.0                  # microphone sound nobody read is dropped beyond this
 PCM_BLOCK = 3200                        # bytes of speaker sound per message (0.1 s)
 LINK_BACK_SECONDS = 10.0                # a live chat goes on this long without Kebbi: after a Wi-Fi freeze (6 s until
                                         # the link times out) she dialled in again a second later, 13 Dec 2026
 
-EMOTIONS = {e["id"]: e for e in json.loads((Path(__file__).parents[1] / "design" / "emotions.json").read_text("utf-8"))}
+def read_emotions() -> dict[str, dict]:
+    return {e["id"]: e for e in json.loads((Path(__file__).parents[1] / "design" / "emotions.json").read_text("utf-8"))}
+
+
+EMOTIONS = read_emotions()
 # The server and the robot app ask for Reachy's emotion moves and emotes by name: what Kebbi shows for each.
 MOVES = {
     "downcast1": "sad", "yes_sad1": "sad", "understanding1": "listen", "attentive1": "listen", "thoughtful1": "listen",
@@ -48,12 +59,30 @@ MOVES = {
     "cheerful1": "laugh", "laughing2": "laugh", "enthusiastic2": "invite", "surprised1": "wow", "welcoming1": "call",
     "disgusted1": "bitter", "irritated1": "pout",
 }
+# The dance tool names one of Reachy's recorded dances (the server's gpt_live_config.DANCES) or none: Kebbi has one dance.
+DANCES = ("chicken_peck", "chin_lead", "dizzy_spin", "grid_snap", "groovy_sway_and_roll", "head_tilt_roll",
+          "interwoven_spirals", "jackson_square", "neck_recoil", "pendulum_swing", "polyrhythm_combo", "sharp_side_tilt",
+          "side_glance_flick", "side_peekaboo", "side_to_side_sway", "simple_nod", "stumble_and_recover", "uh_huh_tilt", "yeah_nod")
+MOVE_LIBRARIES = {"emotion": MOVES, "dance": dict.fromkeys(DANCES, "dance")}
 EMOTES = {"applaud_cheer": "yay", "sympathy_droop_warm": "sad", "curious_tilt": "listen", "alert_attention": "call",
           "listening_attentive": "listen", "calming_sway": "hug"}
 REACTIONS = {"giggle": "smiling", "bob": "smiling", "perk": "surprised", "sway": "smiling", "soften": "sad"}
 REACTION_SECONDS = 1.4
 PLAY_GRACE_SECONDS = 2.0                # past an emotion's own length before it counts as over
-TOUCHED = {1: "head", 2: "chest", 3: "right_hand", 4: "left_hand", 5: "left_cheek", 6: "right_cheek"}   # NUWA's numbers
+TOUCHED = {1: "head", 2: "chest", 3: "right_hand", 4: "left_hand", 5: "left_cheek", 6: "right_cheek"}   # Body.Touch's
+# numbers: the APK turns the robot's own sensor numbers into these with device/<name>.json's "touch"
+
+
+def traditional(text: str) -> str:
+    """Lines written for a voice and the speech recogniser use Simplified characters. Only a clause that Big5 cannot
+    write is converted: zhconv would turn a Traditional name (范, 余, 于) into another character."""
+    def clause(match) -> str:
+        try:
+            match[0].encode("big5")
+            return match[0]
+        except UnicodeEncodeError:
+            return convert(match[0], "zh-tw")
+    return re.sub(r"[^，。？！、：；\s]+", clause, text)
 
 
 def _clamp(value: float, limit: float) -> float:
@@ -64,10 +93,12 @@ class KebbiRobot:
     """`link` is host.link.KebbiLink (or a test's): send(kind, payload), send_json(**message), connected."""
 
     def __init__(self, link, daemon_url: str, *, motion: bool = False, clock=time.monotonic, sleep=time.sleep):
-        self.link, self.daemon_url, self.motion = link, daemon_url, motion
+        self.link, self.daemon_url, self.motion = link, daemon_url, motion and NECK_MEASURED
         self._clock, self._sleep = clock, sleep
         self._frames = threading.Condition()
         self._jpeg: bytes | None = None         # the newest camera frame nobody has read yet
+        self._picture = None, float("-inf")     # the newest one and when it came, for the greeter
+        self.on_sound = None                    # the greeter's ear: a copy of the microphone's sound (int16, 16 kHz)
         self._mic_lock = threading.Lock()
         self._mic: list[np.ndarray] = []
         self._mic_count = 0
@@ -83,22 +114,29 @@ class KebbiRobot:
         self._playing: str | None = None        # the emotion started last
         self.cheered_at = float("-inf")          # the app's own applause (moments.py does not add a second one)
         self.on_touch = lambda where, kind: None
+        self.known_faces = None                 # the greeter's: the names in a picture, for a chat (the robot app asks)
         self.on_robot_key = lambda key: None    # Kebbi's dashboard connects it to another account
         self._dancing = False
         self._look = {"eyes": "asleep", "mode": None, "mood": None, "caption": "", "medicine": False, "visit": False,
-                      "still": not motion}
+                      "arms_down": False, "still": not self.motion}
         self._base: str | None = None           # the emotion that goes on underneath
+        self._eyes: list | None = None          # where her eyes look on the screen; None: about the middle
+        self.page_open = False                  # one of MedCare's pages covers her face
 
     # ── from Kebbi (the link's reader thread) ────────────────────────────
     def on_message(self, kind: bytes, payload: bytes) -> None:
         if kind == b"V":
             with self._frames:
                 self._jpeg = payload
+                self._picture = payload, self._clock()
                 self._frames.notify_all()
         elif kind == b"M":
             if self.mic_volume:
+                sound, tap = np.frombuffer(payload[:len(payload) & ~1], dtype="<i2"), self.on_sound
+                if tap is not None:
+                    tap(sound)
                 with self._mic_lock:
-                    self._mic.append(np.frombuffer(payload[:len(payload) & ~1], dtype="<i2"))
+                    self._mic.append(sound)
                     self._mic_count += len(self._mic[-1])
                     while self._mic_count > MIC_KEEP_SECONDS * LIVE_RATE:
                         self._mic_count -= len(self._mic.pop(0))
@@ -110,6 +148,8 @@ class KebbiRobot:
             elif message.get("type") == "touch" and message.get("where") in TOUCHED:
                 log.info("touched: %s, %s", TOUCHED[message["where"]], message.get("kind"))
                 self.on_touch(TOUCHED[message["where"]], message.get("kind"))
+            elif message.get("type") == "page":
+                self.page_open = message.get("open") is True
             elif message.get("type") == "robot_key":
                 self.on_robot_key(str(message.get("key")))
             elif message.get("type") == "log":
@@ -117,16 +157,21 @@ class KebbiRobot:
 
     def on_connect(self, hello: dict) -> None:
         """Kebbi starts knowing nothing: what it should show, hear and hold now."""
+        if hello.get("device", device.NAME) != device.NAME:   # the 0.5.0 APK says nothing about it
+            log.error("Kebbi's app was built for %s, this program uses %s: start it again with MEDCARE_KEBBI_DEVICE=%s",
+                      hello["device"], device.NAME, hello["device"])
         self.link.send_json(type="mic", on=bool(self.mic_volume))
         self.link.send_json(type="look", **self._look)
         self.link.send_json(type="base", id=self._base)
+        self.link.send_json(type="eyes", at=self._eyes)
         with self._neck_lock:
             self._neck = (0.0, 0.0, 0.0, 0.0, 0.0)
 
     def on_disconnect(self) -> None:
         self._played.set()
+        self.page_open = False
         with self._frames:
-            self._jpeg = None
+            self._jpeg, self._picture = None, (None, float("-inf"))
         with self._mic_lock:
             self._mic, self._mic_count = [], 0
 
@@ -146,6 +191,11 @@ class KebbiRobot:
             log.warning("a camera frame that is no JPEG: %r", exc)
             return None
         return np.ascontiguousarray(rgb[:, :, ::-1])   # BGR, as the SDK gives it
+
+    def picture(self) -> tuple[bytes | None, float]:
+        """The newest camera picture (JPEG) and when it came; the bridge still gets it too."""
+        with self._frames:
+            return self._picture
 
     def get_frame(self) -> np.ndarray | None:
         frame = self.get_camera_frame()
@@ -186,7 +236,9 @@ class KebbiRobot:
         return all([self.link.send(b"A", pcm[at:at + PCM_BLOCK]) for at in range(0, len(pcm), PCM_BLOCK)])
 
     def play_clip(self, path: Path, wait: bool = True, should_stop=None) -> bool:
-        samples, rate = read_wav(Path(path))
+        return self.play_sound(*read_wav(Path(path)), wait, should_stop)
+
+    def play_sound(self, samples: np.ndarray, rate: int, wait: bool = True, should_stop=None) -> bool:
         samples = resample(samples, rate, LIVE_RATE)
         seconds = len(samples) / LIVE_RATE
         with self._speaker:
@@ -238,14 +290,41 @@ class KebbiRobot:
         medicine visit is on, from the call to the family's answer, so Kebbi changes to no other account."""
         self.show(caption=text, medicine=medicine, visit=visit)
 
+    def show_words(self, hers: str, yours: str) -> None:
+        """The subtitles: her words and the words she heard, over the line under the face until the app takes them away
+        (MainActivity.java). Never logged."""
+        yours = yours.lstrip("。，、.,!?！？ ")   # GPT-Live puts the end of their sentence before the next one
+        self.link.send_json(type="words", hers=traditional(hers), yours=traditional(yours))
+
+    def show_page(self, go: str, account: int) -> str | None:
+        """One of MedCare's pages over her face, for this account's login only, or "down", "up" and "close" of the open
+        one. Which page, and who may see it, is the server's rule. The reason when it cannot be; None: done."""
+        if self._look["medicine"] or self._look["visit"]:
+            return "medicine_first"   # the app keeps her face free for it
+        if not go.startswith("/") and not self.page_open:
+            return "no_page_open"
+        return None if self.link.send_json(type="page", go=go, account=account) else "no_robot"
+
     def gesture(self, mode: str | None) -> None:
         self.show(mode=mode)
         self.base("talk" if mode == "speak" else None)
 
+    def look_at(self, box) -> None:
+        """Her eyes toward a face in the camera's picture ([x, y, w, h], 0-1), no motor; None: back to the middle.
+        [right, down] on the screen, -1 to 1. The picture is not mirrored: a face at its left is on her left, which is
+        the right of her screen for the person before her. The app moves the eyes there gently."""
+        eyes = None
+        if box:
+            x, y, w, h = box[:4]
+            eyes = [round(_clamp(1 - 2 * x - w, 1), 2), round(_clamp(2 * y + h - 1, 1), 2)]
+        if eyes != self._eyes:
+            self._eyes = eyes
+            self.link.send_json(type="eyes", at=eyes)
+
     def set_still(self, still: bool) -> None:
         """No motor moves until it is called again: the face, the voice, the camera and the microphone go on."""
-        self.motion = not still
-        self.show(still=still)
+        self.motion = not still and NECK_MEASURED
+        self.show(still=not self.motion)
 
     # ── her emotions ─────────────────────────────────────────────────────
     def base(self, emotion: str | None) -> None:
@@ -266,8 +345,10 @@ class KebbiRobot:
         try:
             if not self.play(emotion, neck=True, **more):
                 return "cancelled"
-            deadline = self._clock() + EMOTIONS[emotion]["seconds"] + PLAY_GRACE_SECONDS
+            deadline = self._clock() + more.get("as", EMOTIONS[emotion])["seconds"] + PLAY_GRACE_SECONDS
             while not self._played.wait(0.05) and self._clock() < deadline:
+                if self._playing != emotion:   # another took over: a stop from here would cut that one short
+                    return "cancelled"
                 if should_stop():
                     self.link.send_json(type="stop")
                     return "cancelled"
@@ -362,7 +443,7 @@ class KebbiRobot:
 
     def gaze_angles(self, u: float, v: float) -> tuple[float, float] | None:
         """The neck angles that look at a point of the 4:3 frame (0-1): the camera sits in the head."""
-        if not self.link.connected:
+        if not self.link.connected or TAN_H is None:
             return None
         with self._neck_lock:
             yaw, pitch = self._neck_now()
@@ -395,14 +476,14 @@ class KebbiRobot:
 
     # ── Reachy's recorded moves, by name ─────────────────────────────────
     def move_names(self, library: str) -> dict[str, str]:
-        return {name: EMOTIONS[emotion]["does"] for name, emotion in MOVES.items()} if library == "emotion" else {}
+        return {name: EMOTIONS[emotion]["does"] for name, emotion in MOVE_LIBRARIES.get(library, {}).items()}
 
     def play_move(self, library: str, name: str, should_stop) -> str:
-        if library != "emotion" or name not in MOVES:
+        if name not in MOVE_LIBRARIES.get(library, {}):
             raise ValueError(f"Kebbi has no {library} move {name}")
         if not self.link.connected:
             raise RuntimeError("no_robot")
-        return self.perform(MOVES[name], should_stop)
+        return self.perform(MOVE_LIBRARIES[library][name], should_stop)
 
     # ── waking and resting ───────────────────────────────────────────────
     def wake(self) -> None:

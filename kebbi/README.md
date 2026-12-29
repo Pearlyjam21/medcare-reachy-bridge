@@ -1,5 +1,15 @@
 # 小慈 on Kebbi
 
+> **This folder is the port to the Kebbi 3** (NUWA NB3, AIR-H300, Android 15), copied from `D:/medcare-kebbi` on
+> 21 Dec 2026. Start with [PORT.md](PORT.md). Each robot's values are in `device/<name>.json`: `build.ps1 -Device`
+> picks one for the APK, `MEDCARE_KEBBI_DEVICE` for the laptop program (without it: `kebbi-air`). The rest of this
+> README describes the Kebbi Air, as before.
+
+> **On GitHub** (`kebbi/` in the robot app's repository) `medcare-kebbi.apk` is the built app for the Kebbi 3, so
+> `install-kebbi.ps1` works without a build. Left out there: `home/` (keys, voice models), `device/team/`, the pictures her
+> face was traced from, and `nuwa-sdk/`. To build, take NuwaSDK 2.1.0.08 from `github.com/nuwarobotics/NuwaSDKSkillExample`
+> (`skill/nuwa-robot-sdk/sdk/android`) and unpack it into `nuwa-sdk/aar/`.
+
 Lets a Kebbi Air (NUWA AIR-H203, Android 9) do what 小慈 does with MedCare: medicine reminders, watching a dose, chat.
 
 - **The app on Kebbi** (`android/`, `medcare-kebbi.apk`) is thin: camera, microphone, speaker, her face, her movements,
@@ -27,13 +37,32 @@ the MedCare server, and leaves what already runs alone. Off: `start-at-signin.ps
 | 連不到 MedCare 伺服器 | The laptop program runs, but the MedCare server does not |
 | 還沒有跟 MedCare 配對 | No robot key, or another robot took this account |
 
+**Login and pages without a finger** (app 0.8.0, 28 Dec 2026): as the app starts it looks whether somebody is still logged
+in; if not, the login page comes up and knows the patient by their face. In a chat 小慈 shows a page when she is asked
+(「打開用藥紀錄」, 「往下」, 「關掉」), and Today's page with her answer about today's medicine. Such a page closes by itself
+after a minute without a touch, and for a medicine visit. The rules are the server's (`docs/notes/voice-pages.md` there);
+it needs the server and robot app 0.18.49 of the same day.
+
+**Subtitles** (app 0.9.0, 28 Dec 2026): under her face stand the words she heard (「您：…」, blue) and what she says
+(white, the last two lines). They go after six seconds of quiet, and then the usual line is back. Nothing of it is kept. It needs the
+server and robot app 0.18.50 of the same day, and the package `zhconv` in `venv`
+(`venv\Scripts\python.exe -m pip install -r requirements.lock`).
+
+**Her arms on the Kebbi 3** (app 0.11.0, 28 Dec 2026): every emotion moves them. For a hug and a goodbye she puts her palms
+together (合十) and bows her head. Asked in a chat to dance, she dances for 15 seconds, once: "stop", or a hand kept on her head,
+ends it. `start-kebbi3.cmd --still` keeps everything still. At the first motor error nothing moves until the app starts again.
+While the camera checks for a pill her arms stay down (app 0.12.0), so her hand can never pass for the patient's; only her
+face reacts until the last dose is seen.
+
 **Another account:** on Kebbi press 今日用藥, log in with that account, then 通知設定 → Reachy 機器人 →
 「將 Kebbi 連接到這個帳號」. The page gets the robot key and hands it to the laptop program, which starts again with it
 (`use_account`); nothing is typed on the laptop. Without Kebbi: pair a robot on the robot card and paste the key on
 http://127.0.0.1:8043. An account has one robot: connecting Kebbi disconnects 小慈 from it. To give it back to 小慈,
 pair 小慈 again on that account's robot card.
 
-**Kebbi hears nothing:** the robot microphone switch (機器人麥克風) on the robot card applies to Kebbi too.
+**Kebbi hears nothing:** the robot microphone switch (機器人麥克風) on the robot card applies to Kebbi too. After a network drop
+she connects again by herself: both sides give up after 6 seconds without a word (app 0.12.0; the app and `host/` must both
+have it, an older `host/` answers no ping and a new app would connect again and again).
 
 ## On another server
 
@@ -55,6 +84,33 @@ addresses, and Docker hides the real one).
 6. On Kebbi: 今日用藥, log in, 通知設定 → Reachy 機器人 → 「將 Kebbi 連接到這個帳號」. A new server has a new database,
    so the old robot key does not work there.
 
+## A server behind https links (15 Dec 2026)
+
+Her program stays on this laptop and only MedCare is elsewhere. Two addresses:
+
+- Robot link: `app_url` in `home/.medcare_kebbi/settings.json` (or http://127.0.0.1:8043), now
+  `https://medcare.example.com`. It answers 401 without a robot key.
+- Dashboard: `.\install-kebbi.ps1 -Dashboard https://medcare.example.com`. It is kept on later installs;
+  `-Dashboard laptop` gives the laptop's pages back.
+
+Then connect the account on Kebbi, as above: every server has its own accounts and keys. Without the cable:
+`adb connect <Kebbi's Tailscale address>:5555` first, `adb disconnect` after.
+Back to the laptop's server: copy `settings.json.bak-laptop-20261215` over `settings.json`, then start her program again.
+
+## On the shared server (since 21 Dec 2026)
+
+Her program runs there and not on this laptop, which is often off. Never start both: they share one robot key.
+
+- `~/medcare-kebbi3` (Kebbi 3) and `~/medcare-kebbi2` (Kebbi Air), each its own compose project: `server/compose.yml`,
+  `server/compose-kebbi2.yml`. Beside the compose file: `Dockerfile`, `requirements.lock`, `host/`, `device/`,
+  `design/emotions.json`, `robot/medcare_reachy` (the robot app) and `home/` (keys, voice models; never in git).
+- Tailscale runs in a container of its own network, and her program shares that network: Kebbi keeps her own address
+  (`link.allowed`), and nothing else on that computer can be reached. Sign in once per robot (the comment in compose.yml).
+- `app_url` is `http://app:8001`: MedCare's device door inside Docker, without the Cloudflare tunnel.
+- Kebbi finds it through `files/link.host` in the app (`install-kebbi.ps1 -Server <address>` writes it).
+- A new version: copy the changed folders there, `docker compose build xiaoci`, then `docker compose up -d xiaoci` in
+  both folders, never during a visit or a chat. MedCare's nightly update does not touch it.
+
 ## Her face and her emotions
 
 - `design/faces.py` is her face, traced from the user's picture (`design/face/source.png`) into parts that flow into each
@@ -65,18 +121,46 @@ addresses, and Docker hides the real one).
 - `host/moments.py` decides when she shows what. While a dose is watched her hands stay low, out of the camera's picture,
   and the celebration waits for the app's own applause or the server's record.
 - A touch is answered by the app at once: head, cheeks, chest, hands. The hand somebody holds never moves. While a dose
-  is given only her face answers. A pat on the head while she rests also wakes her to talk
+  is given only her face answers. A touch anywhere (head, cheeks, chest, hands) while she rests also wakes her to talk
   (`POST /api/device/wake?touch=true`), under the same switches as her name.
+- In a chat her eyes on the screen look at the face the chat looks at, also while every motor is still (app 0.7.0): the
+  visitor she greets or asks for a name, else the patient. The robot app says who (`SlotSession.chat_face`, 0.18.46),
+  `KebbiRobot.look_at` turns the camera's picture into the screen's direction, `FaceView` moves the eyes there gently,
+  and back to the middle when nobody is there. Never during a medicine visit. An older app or robot app: they stay in the middle.
 - Try one with a person next to Kebbi: `curl -X POST http://127.0.0.1:8043/api/emotion/yay`. The real way of each motor
   is then in `adb logcat -s MedCareKebbi` ("trace"). `.../api/still/true` holds every motor.
 
+## She says hello by herself (the greeter, 27 Dec 2026)
+
+While she rests her camera stays on, and she greets the people in the team's face service (Jetson2) by name, listens a
+few seconds, and an answer starts a chat. A stranger is asked for their name and, after a yes, saved there as `guest`.
+For the school, the lab and demos. The rules and the numbers are in `host/greeter.py`; what a visitor's chat may do is the
+MedCare server's (`docs/notes/greeter.md` there). It moves no motor.
+
+- On or off, and who of the face service is this account's patient: http://127.0.0.1:8043/greeter. It starts switched off.
+- She greets somebody she knows from about 2 m and asks a stranger's name from about 1.5 m. Everybody she knows there gets a
+  hello before an answer starts a chat; who comes during a chat gets it afterwards. After a visit or a chat only the one who
+  had it (the account's patient, else whoever is nearest) gets no hello.
+- No hello? The log says why: `[GREETER] person 2: no hello, too far away (0.07, from 0.085)`.
+- She logs nobody in: Kebbi stays on the one account she is connected to, whoever stands there. That account's patient gets
+  their own chat (memory, medicine) after a hello only when nobody else is in the picture; in a group it is a visitor's chat.
+  The patient who comes into one is greeted there, and gets their own once nobody else was seen for 10 seconds (the server's
+  `patient_joins.py`).
+- Settings: `home/.medcare_kebbi/greeter.json` (address, key). The key can also delete everybody in the face service: never
+  put it anywhere else.
+- Asked who is there in any chat, she names the people the face service knows in that one picture, and the patient when the
+  server's own check matched them.
+- It needs a MedCare server with the greeting routes, robot app 0.18.48 (an older one cannot say who is there), the switch for calling her name on, and the microphone and chat consents.
+- The face service keeps a small picture of every face it is shown in its own log, a stranger's too. It is shown one only
+  while somebody stands within about 2.5 m of her, and one picture whenever somebody asks her who is there.
+
 ## Change
 
-- `build.ps1` builds the APK with the Android SDK's own tools (no Gradle). `install-kebbi.ps1` puts it on the Kebbi on
+- `build.ps1 -Device kebbi-air` (or `kebbi-3`) builds the APK for that robot with the Android SDK's own tools (no Gradle). `install-kebbi.ps1` puts it on the Kebbi on
   the USB cable, with the key and this laptop's Tailscale address. Run both after a change in `android/`.
 - `home/signing.keystore` signs the app. Without it Android refuses an update: uninstall first.
 - `home/` holds the robot key, the link key and the voice models. It is not in git.
-- Tests: `venv\Scripts\python.exe -m pytest host -q`.
+- Tests: `venv\Scripts\python.exe -m pytest host -q` (`MEDCARE_ROBOT_APP` names another robot app than the one in use).
 - With Kebbi on the cable: `adb reverse tcp:8765 tcp:8766`, then `venv\Scripts\python.exe -m host.probe` (camera,
   microphone, speaker) or `-m host.neck_check` (which way the neck turns), with `USERPROFILE` set to `home`.
 

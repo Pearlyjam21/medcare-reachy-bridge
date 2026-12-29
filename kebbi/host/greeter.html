@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width">
+<title>Kebbi says hello</title>
+<style>
+  body { font: 20px/1.5 system-ui, sans-serif; max-width: 34rem; margin: 3rem auto; padding: 0 1rem; color: #1d2b25; background: #fbfaf6; }
+  button, select { font: inherit; padding: .6rem 1.2rem; border-radius: .6rem; border: 2px solid #2f6b4f; background: #fff; color: inherit; }
+  button.on { background: #2f6b4f; color: #fff; }
+  #problem { min-height: 3rem; color: #8a3b12; }
+</style>
+<h1>Kebbi says hello</h1>
+<p>Her camera is on while she rests. She greets the people in the team's face database by name. She asks strangers for
+  their name and saves them as <b>guest</b>, only after a yes.</p>
+<p><button id="switch">…</button></p>
+<p id="problem"></p>
+<p><label for="patient">The patient of this account (everybody else is a visitor):</label><br>
+  <select id="patient"><option value="">Nobody: everybody is a visitor</option></select></p>
+<script>
+  const $ = id => document.getElementById(id);
+  let now = {};
+  function show(state) {
+    now = state;
+    $("switch").textContent = state.on ? "ON (press to switch off)" : "OFF (press to switch on)";
+    $("switch").className = state.on ? "on" : "";
+    $("problem").textContent = state.problem || "";
+    $("patient").value = state.patient ?? "";
+  }
+  async function ask(update) {
+    const options = update && { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(update) };
+    try { show(await (await fetch("/api/greeter", options)).json()); }
+    catch { $("problem").textContent = "Kebbi's program does not answer. Is its window open?"; }
+  }
+  $("switch").onclick = () => ask({ on: !now.on });
+  $("patient").onchange = event => ask({ patient: event.target.value ? Number(event.target.value) : null });
+  fetch("/api/greeter/people").then(answer => answer.ok ? answer.json() : Promise.reject()).then(people => {
+    for (const person of people) $("patient").add(new Option(`${person.name} (${person.label || "no label"})`, person.id));
+  }).catch(() => { $("problem").textContent = "The face database does not answer."; }).finally(() => {
+    ask();
+    setInterval(() => document.activeElement === $("patient") || ask(), 3000);
+  });
+</script>
+</html>

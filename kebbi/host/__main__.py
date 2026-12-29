@@ -4,7 +4,7 @@
     start-kebbi.cmd --still   (no motor moves)
 
 The settings page (server address, robot key) is http://127.0.0.1:8043, this laptop only. Everything this program
-keeps is under D:/medcare-kebbi/home (start-kebbi.cmd points the home folder there): settings.json with the robot
+keeps is under home/ in this folder (start-kebbi.cmd points the home folder there): settings.json with the robot
 key, link.key shared with the APK, the voice models and the live voice's lines.
 """
 
@@ -18,6 +18,7 @@ import threading
 import time
 from pathlib import Path
 
+import httpx
 import uvicorn
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse
@@ -26,16 +27,19 @@ from pydantic import BaseModel, Field
 
 from host.robot_app import ROBOT_APP   # before medcare_reachy: it finds it
 from medcare_reachy import service as robot_service
-from medcare_reachy.bridge import microphone
+from medcare_reachy.bridge import microphone, reachy_hardware
 from medcare_reachy.service import BridgeService, default_bridge
 from medcare_reachy.settings_store import SettingsError, SettingsStore
 from medcare_reachy.web import register_routes
 
+from host import device
+from host.greeter import Greeter, MedCare
 from host.link import KebbiLink
-from host.moments import MEDICINE_STEPS, Moments
-from host.robot import EMOTIONS, KebbiRobot
+from host.moments import MEDICINE_STEPS, Moments, arms_down
+from host.robot import EMOTIONS, NECK_MEASURED, KebbiRobot, read_emotions
 
 log = logging.getLogger("kebbi")
+reachy_hardware.MAX_DANCE_REPEAT = 1   # the chat asks for two rounds: Reachy's dances are short, Kebbi's takes 15 s
 
 WEB_PORT = 8043   # 8042 is 小慈's own settings page
 DATA = Path.home() / ".medcare_kebbi"
@@ -54,6 +58,11 @@ RESTARTS = 8   # tries of up to 15 s each (service.stop)
 
 class Volume(BaseModel):
     volume: int = Field(ge=0, le=100)
+
+
+class GreeterUpdate(BaseModel):
+    on: bool | None = None
+    patient: int | None = None
 
 
 def link_key(path: Path) -> bytes:
@@ -90,6 +99,7 @@ class Visit:
 
     def __init__(self, robot: KebbiRobot):
         self.robot, self.runner, self.moments = robot, None, Moments()
+        self.greeter = None   # who her eyes look at while no visit is on
         robot.on_touch = self.touched
 
     def bridge(self, *args, on_runner, **options):
@@ -105,15 +115,19 @@ class Visit:
         if step == "SLEEP":
             step = None
         latest = runner.stream.latest if slot is not None else None
-        for what, emotion in self.moments.see(now, step, bool(getattr(slot, "doses", None)), latest,
-                                              dict(getattr(slot, "outcomes", {})), robot.cheered_at):
+        # Whom a chat looks at is the robot app's rule. One before 0.18.46 does not say it: her eyes stay in the middle.
+        greeted = self.greeter.face() if slot is None and self.greeter is not None else None
+        robot.look_at(slot.chat_face() if hasattr(slot, "chat_face") else greeted)
+        doses, outcomes = getattr(slot, "doses", None) or [], dict(getattr(slot, "outcomes", {}))
+        robot.show(arms_down=arms_down(step, doses, outcomes))   # before the emotion that comes with the step
+        for what, emotion in self.moments.see(now, step, bool(doses), latest, outcomes, robot.cheered_at):
             log.info("[EMOTION] %s %s", what, emotion)
             (robot.play if what == "play" else robot.base)(emotion)
 
     def touched(self, where: str, kind: str) -> None:
-        """A pat on the head while she rests starts a chat, as her name does (the same consents and switches)."""
+        """A touch anywhere while she rests wakes her to listen, as her name does (the same consents, switches and limits)."""
         runner = self.runner
-        if where == "head" and runner is not None and runner.slot is None and runner.wake is not None:
+        if runner is not None and runner.slot is None and runner.wake is not None:
             runner.wake.touched()
 
 
@@ -163,12 +177,38 @@ def web_app(service: BridgeService, robot: KebbiRobot, visit: "Visit") -> FastAP
         if getattr(visit.runner, "slot", None) is not None:
             raise HTTPException(409, "Kebbi is busy")
         robot.caption(f"{EMOTIONS[emotion]['zh']}")
-        return {"emotion": emotion, "outcome": robot.perform(emotion, trying=True), "still": not robot.motion}
+        # read again: one that design/moves.py just wrote is tried without a new APK
+        return {"emotion": emotion, "outcome": robot.perform(emotion, trying=True, **{"as": read_emotions()[emotion]}),
+                "still": not robot.motion}
 
     @app.post("/api/still/{still}")
     def set_still(still: bool):
         robot.set_still(still)
         return {"still": not robot.motion}
+
+    # The greeter's page: on or off, and who of the face service is this account's patient
+    @app.get("/greeter")
+    def greeter_page():
+        return FileResponse(Path(__file__).parent / "greeter.html")
+
+    @app.get("/api/greeter")
+    def greeter_status():
+        return visit.greeter.status()
+
+    @app.get("/api/greeter/people")
+    def greeter_people():
+        try:
+            return visit.greeter.known()
+        except httpx.HTTPError as error:
+            raise HTTPException(502, "the face service does not answer") from error
+
+    @app.put("/api/greeter")
+    def set_greeter(update: GreeterUpdate):
+        if update.on is not None:
+            visit.greeter.switch(update.on)
+        if "patient" in update.model_fields_set:
+            visit.greeter.set_patient(update.patient)
+        return visit.greeter.status()
 
     app.mount("/static", StaticFiles(directory=static))
     return app
@@ -200,10 +240,14 @@ def main() -> None:
     visit = Visit(robot)
     service = BridgeService(robot, store, bridge=lambda body, settings, models, on_runner: visit.bridge(
         body, settings, models, on_runner=on_runner, store=store))
+    greeter = visit.greeter = Greeter(robot, lambda: visit.runner, MedCare(store.load), path=DATA / "greeter.json")
+    robot.known_faces = greeter.known_faces
     keys = queue.Queue()   # one thread takes them in turn, so the last button press wins
     robot.on_robot_key = keys.put
+    if not NECK_MEASURED:
+        log.warning("%s: the neck is not measured yet (device/%s.json): every motor stays still", device.NAME, device.NAME)
     log.info("waiting for Kebbi on port %d; motors %s; settings page http://127.0.0.1:%d", link.port,
-             "still" if options.still else "on (never the wheels)", WEB_PORT)
+             "still" if not robot.motion else "on (never the wheels)", WEB_PORT)
     link.start()
     service.start()
     stopping = threading.Event()
@@ -212,7 +256,7 @@ def main() -> None:
         while not stopping.wait(1.0):
             status = service.status()
             step = status.get("slot_state")
-            robot.caption(caption(status), step in MEDICINE_STEPS, step not in NO_VISIT)
+            robot.caption(not step and greeter.text or caption(status), step in MEDICINE_STEPS, step not in NO_VISIT)
 
     def emotions() -> None:
         while not stopping.wait(MOMENT_SECONDS):
@@ -229,6 +273,7 @@ def main() -> None:
     threading.Thread(target=accounts, name="kebbi-accounts", daemon=True).start()
     threading.Thread(target=captions, name="kebbi-captions", daemon=True).start()
     threading.Thread(target=emotions, name="kebbi-emotions", daemon=True).start()
+    threading.Thread(target=greeter.run, args=(stopping,), name="kebbi-greeter", daemon=True).start()
     try:
         uvicorn.run(web_app(service, robot, visit), host="127.0.0.1", port=WEB_PORT, log_level="warning")
     finally:

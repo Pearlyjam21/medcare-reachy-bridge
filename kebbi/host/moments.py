@@ -14,7 +14,15 @@ STEPS = {   # entering a medicine step: what she plays once, and what goes on un
 CALL_AGAIN_SECONDS = 9.0    # while she looks for the patient
 HOLD_AGAIN_SECONDS = 6.0    # one hand-to-mouth movement is one held breath
 CHEER_WAIT_SECONDS = 1.2    # the app cheers by itself when it is sure: only then is there nothing to add
+PILL_CHECK = ("MED_PROMPT", "WATCHING")   # the server looks for a hand at the mouth
+SEEN = {"recorded", "needs_confirm", "already_resolved"}   # the check of this dose is over
 MEDICINE_STEPS = ("ANNOUNCE", "MEAL_ANSWER", "MED_PROMPT", "WATCHING")
+
+
+def arms_down(step: str | None, doses: list, outcomes: dict) -> bool:
+    """While the camera checks for a pill her own hands stay down, so they can never pass for the patient's (28 Dec 2026:
+    a "hand at the mouth" 1.4 s after she raised both fists). Her face goes on, and the cheer after the last dose."""
+    return step in PILL_CHECK and any(outcomes.get(dose["intk_id"]) not in SEEN for dose in doses)
 
 
 class Moments:
@@ -47,7 +55,7 @@ class Moments:
         if medicine and step == "SEARCHING" and now - self._called >= CALL_AGAIN_SECONDS:
             self._called = now
             todo.append(("play", "call"))
-        if medicine and step in ("MED_PROMPT", "WATCHING") and now - self._held >= HOLD_AGAIN_SECONDS \
+        if medicine and step in PILL_CHECK and now - self._held >= HOLD_AGAIN_SECONDS \
                 and ((latest or {}).get("detector") or {}).get("stage") in AT_MOUTH:
             self._held = now
             todo.append(("play", "hold"))

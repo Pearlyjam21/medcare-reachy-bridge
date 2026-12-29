@@ -5,8 +5,10 @@ import android.content.Context;
 import android.graphics.Bitmap;
 import android.graphics.Color;
 import android.graphics.Rect;
+import android.net.Uri;
 import android.util.Log;
 import android.view.Gravity;
+import android.view.MotionEvent;
 import android.view.View;
 import android.webkit.JavascriptInterface;
 import android.webkit.PermissionRequest;
@@ -25,11 +27,15 @@ import java.util.function.Supplier;
 
 /**
  * The MedCare dashboard over 小慈's face. It lives inside the app's own screen, so she keeps seeing, hearing and speaking
- * behind it. Only the laptop's MedCare pages open here. A page that asks for the camera (face login, scanning) borrows
+ * behind it. Only MedCare's own pages open here: the laptop's, or those of the https address in link.web. A page that asks for the camera (face login, scanning) borrows
  * it from her; the microphone stays hers. Settings can connect Kebbi to the account that is logged in (Account).
+ *
+ * A page also opens without a finger: asked for by voice (go), or as the app starts, unseen, to find out whether somebody is
+ * still logged in (start). Such a page closes by itself once nobody has touched it for a minute.
  */
 final class Dashboard extends LinearLayout {
     private static final int BAR = Color.rgb(18, 50, 74);
+    private static final long UNTOUCHED_MS = 60_000;
     private static final String LAPTOP = "http://" + Door.HOST + ":" + Door.PORT + "/";
 
     private final TextView caption;
@@ -38,8 +44,11 @@ final class Dashboard extends LinearLayout {
     private final Supplier<Link> link;
     private WebView web;
     private Door door;
-    private volatile boolean ours;   // the page that shows is the laptop's
-    volatile boolean visit;          // a medicine visit is on: no other account now
+    private String home = LAPTOP;    // where MedCare's pages are, ending in /
+    private volatile boolean ours;   // the page that shows is MedCare's
+    private volatile boolean visit;  // a medicine visit is on: no other account now
+    private boolean byItself;        // nobody pressed a button for this page
+    private final Runnable untouched = this::untouched;
 
     /**
      * @param borrowCamera frees the camera, then runs what it is given
@@ -60,6 +69,7 @@ final class Dashboard extends LinearLayout {
         caption.setTextColor(Color.WHITE);
         caption.setTextSize(22);
         caption.setSingleLine();
+        caption.setEllipsize(android.text.TextUtils.TruncateAt.START);   // of a long subtitle the newest words
         caption.setPadding(24, 0, 24, 0);
         bar.addView(caption);
         addView(bar, new LayoutParams(LayoutParams.MATCH_PARENT, 60));
@@ -97,21 +107,87 @@ final class Dashboard extends LinearLayout {
             Link now = link.get();
             return ours && now != null && now.sendJson("robot_key", "key", key);
         }
+
+        /** The login needs somebody to look at: the page that was opened unseen comes up. */
+        @JavascriptInterface public void show() { if (ours) post(() -> { if (web != null) up(); }); }
+
+        /** Nothing more to do here: her face again. */
+        @JavascriptInterface public void close() { if (ours) post(Dashboard.this::shut); }
     }
 
     void say(String words) { caption.setText(words); }
 
-    boolean isOpen() { return getVisibility() == VISIBLE; }
+    /** The first page, for a finger on the button. */
+    void open(String laptop, String site) {
+        if (!load(laptop, site, "dashboard")) return;
+        byItself = false;
+        up();
+    }
+
+    /** As the app starts: /face closes itself when the login is still good, else its login page asks to be shown. */
+    void start(String laptop, String site) {
+        if (web != null || !load(laptop, site, "face")) return;
+        byItself = true;
+        setVisibility(INVISIBLE);   // not GONE: the page gets its size
+        closeLater();
+    }
+
+    /** By voice: a page of `account`, or "down", "up" and "close" of the open one. */
+    void go(String laptop, String site, String go, int account) {
+        if (go.equals("close")) shut();
+        else if (go.equals("down") || go.equals("up")) {
+            if (web == null) return;
+            if (go.equals("down")) web.pageDown(false); else web.pageUp(false);
+            closeLater();
+        } else if (go.matches("/[a-z]+") && load(laptop, site, go.substring(1) + "?account=" + account)) {
+            byItself = true;
+            up();
+        }
+    }
+
+    /** A medicine visit begins or ends: a page nobody pressed for makes room, and gives the camera back. */
+    void visit(boolean on) {
+        visit = on;
+        if (on && byItself) shut();
+    }
+
+    private void up() {
+        setVisibility(VISIBLE);
+        closeLater();
+        Link now = link.get();
+        if (now != null) now.sendJson("page", "open", true);
+    }
+
+    /** The minute starts again; not for a page somebody pressed for. */
+    private void closeLater() {
+        removeCallbacks(untouched);
+        if (byItself) postDelayed(untouched, UNTOUCHED_MS);
+    }
+
+    private void untouched() {
+        if (getPaddingBottom() > 0) closeLater();   // the keyboard is up: somebody is typing
+        else shut();
+    }
+
+    @Override public boolean dispatchTouchEvent(MotionEvent touch) {
+        closeLater();
+        return super.dispatchTouchEvent(touch);
+    }
 
     @SuppressLint("SetJavaScriptEnabled")
-    void open(String laptop) {
+    private boolean load(String laptop, String site, String path) {
         if (web == null) {
-            try {
-                door = new Door(laptop);
-            } catch (IOException e) {
-                Log.w(MainActivity.TAG, "no dashboard: " + e);
-                return;
+            boolean online = site.startsWith("https://");   // only https: else Kebbi's browser gives no camera
+            home = online ? site.replaceAll("/+$", "") + "/" : LAPTOP;
+            if (!online) {
+                try {
+                    door = new Door(laptop);
+                } catch (IOException e) {
+                    Log.w(MainActivity.TAG, "no dashboard: " + e);
+                    return false;
+                }
             }
+            String host = Uri.parse(home).getHost();
             web = new WebView(getContext());
             WebSettings settings = web.getSettings();
             settings.setJavaScriptEnabled(true);
@@ -121,34 +197,38 @@ final class Dashboard extends LinearLayout {
             settings.setMediaPlaybackRequiresUserGesture(false);   // the camera's picture starts by itself
             web.setWebChromeClient(new WebChromeClient() {   // also shows the pages' own questions (OK / Cancel)
                 @Override public void onPermissionRequest(PermissionRequest request) {
-                    boolean camera = Door.HOST.equals(request.getOrigin().getHost())
+                    boolean camera = host.equals(request.getOrigin().getHost())
                             && Arrays.asList(request.getResources()).contains(PermissionRequest.RESOURCE_VIDEO_CAPTURE);
                     if (!camera) request.deny();
                     else borrowCamera.accept(() -> request.grant(new String[] {PermissionRequest.RESOURCE_VIDEO_CAPTURE}));
                 }
             });
-            web.addJavascriptInterface(new Account(), "Kebbi");   // for the laptop's pages only (`ours`); they have no frames
+            web.addJavascriptInterface(new Account(), "Kebbi");   // for MedCare's pages only (`ours`); they have no frames
             web.setWebViewClient(new WebViewClient() {
                 @Override public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
-                    return !request.getUrl().toString().startsWith(LAPTOP);   // true: does not open
+                    return !request.getUrl().toString().startsWith(home);   // true: does not open
                 }
                 @Override public void onPageStarted(WebView view, String url, Bitmap icon) {
-                    ours = url.startsWith(LAPTOP);
+                    ours = url.startsWith(home);
                 }
             });
             page.addView(web, new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT));
-            web.loadUrl(LAPTOP + "dashboard");
         }
-        setVisibility(VISIBLE);
+        web.loadUrl(home + path);
+        return true;
     }
 
     /** Back to the face. The page goes too: Kebbi has little memory, and the next opening shows today's state. */
     void shut() {
         setVisibility(GONE);
+        removeCallbacks(untouched);
         if (web == null) return;
+        Link now = link.get();
+        if (now != null) now.sendJson("page", "open", false);
         page.removeView(web);
         web.destroy();
         web = null;
-        door.close();
+        if (door != null) door.close();
+        door = null;
     }
 }

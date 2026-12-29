@@ -1,7 +1,9 @@
 """Which way Kebbi's neck really turns, measured with its own camera: python -m host.neck_check (the host stopped).
 
 The camera sits in the head, so when the head turns left the picture's content moves right, and when it looks down the
-content moves up. Moves the neck 20° to each side and 8° down and up; a person must be next to Kebbi."""
+content moves up. Moves the neck 20° to each side and 8° down and up (less where device/<name>.json allows less); a
+person must be next to Kebbi. It also prints the camera's horizontal view that each sideways shift implies: the value
+for camera.hfov_deg."""
 
 import logging
 import math
@@ -11,7 +13,8 @@ from pathlib import Path
 import numpy as np
 
 from host.link import CHECK_PORT, KebbiLink, wait_until   # noqa: E402
-from host.robot import TAN_H, KebbiRobot   # noqa: E402
+from host import device   # noqa: E402
+from host.robot import NECK_MEASURED, NECK_PITCH, NECK_YAW, TAN_H, KebbiRobot   # noqa: E402
 
 
 def picture(robot) -> np.ndarray:
@@ -36,6 +39,8 @@ def shift(before: np.ndarray, after: np.ndarray) -> tuple[int, int, float]:
 
 def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
+    if not NECK_MEASURED:
+        raise SystemExit(f"device/{device.NAME}.json has no neck range yet: put a small one in first, with the user watching")
     key = bytes.fromhex((Path.home() / ".medcare_kebbi" / "link.key").read_text().strip())
     link = KebbiLink(key, lambda *m: robot.on_message(*m), lambda hello: robot.on_connect(hello),
                      lambda: robot.on_disconnect(), port=CHECK_PORT)
@@ -46,16 +51,20 @@ def main() -> None:
     robot.wake()
     robot.caption("我要轉頭了，請等我 20 秒")
     time.sleep(3)
-    focal = 320 / TAN_H
-    for name, yaw, pitch in (("left", 20, 0), ("right", -20, 0), ("down", 0, 8), ("up", 0, -8)):
+    turn, nod = min(20, NECK_YAW), min(8, NECK_PITCH)   # the Air: 20 and 8, as before
+    for name, yaw, pitch in (("left", turn, 0), ("right", -turn, 0), ("down", 0, nod), ("up", 0, -nod)):
         robot.look(0, 0)
         time.sleep(1.8)
         front = picture(robot)
         robot.look(yaw, pitch)
         time.sleep(1.8)
         x, y, sure = shift(front, picture(robot))
-        print(f"asked {name:5}: content moved {x:+4d} px right, {y:+4d} px down (if the sign is right: "
-              f"{focal * math.tan(math.radians(yaw)):+.0f}, {-focal * math.tan(math.radians(pitch)):+.0f}), match {sure:.3f}")
+        expected = "" if TAN_H is None else (f" (if the sign is right: {320 / TAN_H * math.tan(math.radians(yaw)):+.0f}, "
+                                              f"{-320 / TAN_H * math.tan(math.radians(pitch)):+.0f})")
+        view = (f", horizontal view {2 * math.degrees(math.atan(320 * math.tan(math.radians(abs(yaw))) / abs(x))):.1f}°"
+                if yaw and x else "")
+        print(f"asked {name:5} ({yaw:+.0f}°, {pitch:+.0f}°): content moved {x:+4d} px right, {y:+4d} px down{expected}, "
+              f"match {sure:.3f}{view}")
     robot.look(0, 0)
     robot.caption("")
     robot.sleep()

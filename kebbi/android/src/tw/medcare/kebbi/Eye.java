@@ -21,13 +21,18 @@ import java.nio.ByteBuffer;
 import java.util.Collections;
 import java.util.function.Consumer;
 
-/** Kebbi's front camera as 640x480 JPEGs, at most FPS a second (the server records a dose only from 12 on).
- *  There is one camera: a dashboard page may borrow it (lend), and it comes back when the page lets go. */
+/** Kebbi's front camera as JPEGs of the profile's size (640x480), at most its fps a second (the server records a dose
+ *  only from 12 on). There is one camera: a dashboard page may borrow it (lend), and it comes back when the page lets go.
+ *  KEBBI 3: whether its 13 MP camera offers 640x480 YUV and how its sensor is turned (SENSOR_ORIENTATION) are measured
+ *  first (tools/probe-kebbi3.ps1). If 640x480 is refused, start() must pick a larger 4:3 size and frame() scale it
+ *  down; if the picture is turned, frame() must turn it. Neither is done here until it is known to be needed. */
 final class Eye {
-    private static final int WIDTH = 640, HEIGHT = 480, FPS = 15, QUALITY = 80;
+    private static final int QUALITY = 80;
     private static final long REOPEN_MS = 2000, LEND_MS = 10_000;
 
     private final CameraManager cameras;
+    private final int WIDTH, HEIGHT, FPS;   // the profile's
+    private final String id, autofocus;     // null: the front camera, else the first; the camera's own focus
     private final Consumer<byte[]> frames;
     private final HandlerThread thread = new HandlerThread("eye");
     private final Handler handler;
@@ -38,8 +43,13 @@ final class Eye {
     private boolean lent, taken;    // lent to a page, and the page has opened it
     private long nextAt;
 
-    Eye(Context context, Consumer<byte[]> frames) {
+    Eye(Context context, Consumer<byte[]> frames, Profile body) {
         cameras = context.getSystemService(CameraManager.class);
+        WIDTH = body.width;
+        HEIGHT = body.height;
+        FPS = body.fps;
+        id = body.cameraId;
+        autofocus = body.autofocus;
         this.frames = frames;
         thread.start();
         handler = new Handler(thread.getLooper());
@@ -97,10 +107,13 @@ final class Eye {
     private void start() {
         if (lent || device != null || reader != null) return;
         try {
-            String id = cameras.getCameraIdList()[0];
-            for (String each : cameras.getCameraIdList()) {
-                Integer facing = cameras.getCameraCharacteristics(each).get(CameraCharacteristics.LENS_FACING);
-                if (facing != null && facing == CameraCharacteristics.LENS_FACING_FRONT) { id = each; break; }
+            String id = this.id;
+            if (id == null) {
+                id = cameras.getCameraIdList()[0];
+                for (String each : cameras.getCameraIdList()) {
+                    Integer facing = cameras.getCameraCharacteristics(each).get(CameraCharacteristics.LENS_FACING);
+                    if (facing != null && facing == CameraCharacteristics.LENS_FACING_FRONT) { id = each; break; }
+                }
             }
             Range<Integer> rate = rate(cameras.getCameraCharacteristics(id));
             reader = ImageReader.newInstance(WIDTH, HEIGHT, ImageFormat.YUV_420_888, 3);
@@ -130,7 +143,7 @@ final class Eye {
     }
 
     /** The steadiest rate range that still reaches FPS, so a dim room cannot pull the camera below it if it can help. */
-    private static Range<Integer> rate(CameraCharacteristics c) {
+    private Range<Integer> rate(CameraCharacteristics c) {
         Range<Integer> best = null;
         Range<Integer>[] all = c.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES);
         if (all != null) for (Range<Integer> r : all) {
@@ -147,6 +160,8 @@ final class Eye {
             CaptureRequest.Builder request = camera.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW);
             request.addTarget(reader.getSurface());
             if (rate != null) request.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, rate);
+            if ("continuous-video".equals(autofocus))
+                request.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO);
             camera.createCaptureSession(Collections.singletonList(reader.getSurface()),
                     new CameraCaptureSession.StateCallback() {
                 @Override public void onConfigured(CameraCaptureSession session) {
@@ -188,7 +203,7 @@ final class Eye {
         }
     }
 
-    private static byte[] nv21(Image image) {
+    private byte[] nv21(Image image) {
         byte[] out = new byte[WIDTH * HEIGHT * 3 / 2];
         Image.Plane[] planes = image.getPlanes();
         ByteBuffer y = planes[0].getBuffer();

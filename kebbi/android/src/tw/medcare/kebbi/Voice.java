@@ -22,6 +22,8 @@ final class Voice {
     private volatile int clears;
     /** How loud the sound just handed to the speaker is, 0 to 1: the mouth follows it. */
     volatile float level;
+    /** When it last made a sound (SystemClock.uptimeMillis). */
+    volatile long soundAt;
 
     Voice() {
         track.play();
@@ -51,6 +53,7 @@ final class Voice {
                 for (int at = 0; at < block.length && clears == before; at += step) {
                     int size = Math.min(step, block.length - at);
                     level = loudness(block, at, size);
+                    if (level > .02f) soundAt = android.os.SystemClock.uptimeMillis();
                     int rest = size;
                     while (rest > 0 && clears == before) {   // a short write: the track was paused by clear()
                         int wrote = track.write(block, at + size - rest, rest);

@@ -15,10 +15,10 @@ import host.robot_app   # noqa: E402, F401 (finds medcare_reachy)
 from medcare_reachy.bridge import gestures, media   # noqa: E402
 from medcare_reachy.settings_store import SettingsStore   # noqa: E402
 
-from host.__main__ import use_account   # noqa: E402
+from host.__main__ import Visit, use_account   # noqa: E402
 from host.link import Channel, KebbiLink, LinkClosed, allowed, wait_until   # noqa: E402
 from host.moments import Moments   # noqa: E402
-from host.robot import (EMOTES, EMOTIONS, LINK_BACK_SECONDS, MOVES, NECK_PITCH, NECK_YAW,   # noqa: E402
+from host.robot import (DANCES, EMOTES, EMOTIONS, LINK_BACK_SECONDS, MOVES, NECK_PITCH, NECK_YAW,   # noqa: E402
                         KebbiRobot)
 
 KEY = b"k" * 32
@@ -94,6 +94,15 @@ def test_messages_pass_both_ways_and_are_not_readable_on_the_wire(link):
     made.send(b"A", b"a secret sentence")
     length = int.from_bytes(kebbi.sock.recv(4), "big")
     assert b"secret" not in kebbi.sock.recv(length)
+
+
+def test_every_ping_is_answered_so_kebbi_notices_a_dead_link_too(link):
+    made, *_ = link
+    kebbi = dial(made)
+    kebbi.send(b"J", b'{"type":"ping"}')   # as Link.java writes it
+    assert kebbi.receive() == (b"J", b'{"type":"pong"}')
+    source = (Path(__file__).parents[1] / "android/src/tw/medcare/kebbi/Link.java").read_text("utf-8")
+    assert "setSoTimeout(SILENCE_MS)" in source and '"pong"' in source
 
 
 def test_without_the_key_nobody_gets_in_or_disturbs_the_link_in_use(link):
@@ -233,6 +242,8 @@ def test_every_name_the_app_and_the_server_use_is_an_emotion_kebbi_has():
     import re
 
     assert set(re.findall(r'^    "(\w+)":', asked, re.M)) <= set(MOVES)
+    dances = source[source.index("DANCES = {"):source.index("MAX_DANCE_REPEAT")]
+    assert set(re.findall(r'^    "(\w+)":', dances, re.M)) == set(DANCES)   # whichever she names, Kebbi dances
 
 
 def test_a_move_is_waited_for_and_one_replaced_before_does_not_count():
@@ -245,6 +256,18 @@ def test_a_move_is_waited_for_and_one_replaced_before_does_not_count():
     assert not robot._played.is_set()
     with pytest.raises(ValueError):
         robot.play_move("dance", "wow", lambda: False)
+    assert robot.play_move("dance", "yeah_nod", lambda: False) == "completed" and wire.last("play")["id"] == "dance"
+
+
+def test_a_move_another_took_over_from_does_not_stop_that_one():
+    robot, wire, clock = body(motion=True)
+
+    def taken_over():
+        robot.play("bye", neck=True)
+        return False
+
+    assert robot.perform("dance", taken_over) == "cancelled"
+    assert "stop" not in [m["type"] for m in wire.json]
 
 
 def test_a_move_can_be_stopped_and_one_without_an_end_is_not_waited_for_for_ever():
@@ -279,6 +302,98 @@ def test_a_touch_is_told_by_name():
     assert felt == [("head", "tap")]
 
 
+# ── her eyes on the screen ───────────────────────────────────────────────
+@pytest.mark.parametrize("box, at", [
+    ([.4, .4, .2, .2], [0, 0]),              # in front of her
+    ([.1, .4, .2, .2], [.6, 0]),             # left in the picture: her left, the right of the screen for who faces her
+    ([.7, .1, .2, .2], [-.6, -.6]),          # right and high (y is down on the screen, as in the picture)
+    ([-.3, .9, .2, .4], [1, 1]),             # half out of the picture: never past the edge of the eye
+])
+def test_her_eyes_look_where_the_face_is(box, at):
+    robot, wire, _ = body()                  # still, as on the Kebbi 3: the eyes need no motor
+    robot.look_at(box)
+    assert wire.json == [{"type": "eyes", "at": pytest.approx(at)}]
+
+
+def test_the_eyes_are_told_only_a_change_and_go_back_when_nobody_is_there():
+    robot, wire, _ = body()
+    robot.look_at(None)
+    assert wire.json == []
+    for box in ([.1, .4, .2, .2], [.1, .4, .2, .2], [.101, .4, .2, .2], None, None):
+        robot.look_at(box)
+    assert [m["at"] for m in wire.json] == [[.6, 0], None]
+
+
+def seen_by(slot):
+    robot, wire, _ = body()
+    visit = Visit(robot)
+    visit.runner = type("Runner", (), {"slot": slot, "stream": type("Stream", (), {"latest": {}})()})()
+    visit.look(0.0)
+    return [m["at"] for m in wire.json if m["type"] == "eyes"]
+
+
+def test_her_eyes_go_where_the_chat_looks_and_nowhere_with_an_older_robot_app():
+    class Slot:
+        state, doses, outcomes = "CHECKIN", [], {}
+
+    assert seen_by(Slot()) == [] == seen_by(None)
+    Slot.chat_face = lambda self: [.1, .4, .2, .2]
+    assert seen_by(Slot()) == [[.6, 0]]
+
+
+def test_her_arms_stay_down_from_the_prompt_until_the_last_dose_is_seen():
+    """Her own raised hand must never pass for the patient's in the pill check."""
+    class Slot:
+        state, doses, outcomes = "SEARCHING", [{"intk_id": 5}, {"intk_id": 6}], {}
+
+    robot, wire, _ = body()
+    visit = Visit(robot)
+    visit.runner = type("Runner", (), {"slot": Slot, "stream": type("Stream", (), {"latest": {}})()})()
+    down = lambda: [m["arms_down"] for m in wire.json if m["type"] == "look"]
+    visit.look(0.0)
+    assert True not in down()
+    Slot.state = "MED_PROMPT"
+    visit.look(1.0)
+    look, play = [m for m in wire.json if m["type"] == "look" or m.get("id") == "invite"][-2:]
+    assert look["arms_down"] and play["id"] == "invite"   # down before the emotion that comes with the step
+    Slot.state, Slot.outcomes = "WATCHING", {5: "needs_confirm"}
+    visit.look(2.0)
+    Slot.outcomes = {5: "needs_confirm", 6: "dose_too_soon"}
+    visit.look(3.0)
+    assert down()[-1] is True   # the second one is not seen yet
+    Slot.outcomes = {5: "needs_confirm", 6: "recorded"}
+    visit.look(4.0)
+    assert down()[-1] is False   # she may cheer
+
+
+def test_the_robot_app_says_whose_face_the_chat_looks_at():
+    """The one owner of whom to look at: Kebbi's program never reads the server's boxes by itself."""
+    from medcare_reachy.bridge.session import SlotSession
+
+    if not hasattr(SlotSession, "chat_face"):
+        pytest.skip("a robot app before 0.18.46")
+    for path in Path(__file__).parent.glob("*.py"):
+        if path.name != "test_host.py":
+            assert "look_box" not in path.read_text("utf-8") and "target_box" not in path.read_text("utf-8"), path.name
+
+
+@pytest.mark.parametrize("where", ["head", "chest", "right_hand", "left_hand", "left_cheek", "right_cheek"])
+def test_a_touch_anywhere_wakes_her_while_she_rests_and_only_then(where):
+    """The user, 21 Dec 2026: touching any of her sensors wakes her to listen, as calling 小慈 does."""
+    robot, *_ = body()
+    woken = []
+    runner = type("Runner", (), {"slot": None, "wake": type("Wake", (), {"touched": lambda self: woken.append(where)})()})()
+    visit = Visit(robot)
+    robot.on_touch(where, "tap")                      # no bridge yet
+    visit.runner = runner
+    robot.on_touch(where, "tap")
+    runner.slot = object()                            # a visit or a chat is on: a touch starts nothing over it
+    robot.on_touch(where, "hold")
+    runner.slot, runner.wake = None, None             # she may not listen (no consent, or the microphone is off)
+    robot.on_touch(where, "tap")
+    assert woken == [where]
+
+
 # ── when she shows what ──────────────────────────────────────────────────
 class Service:
     """BridgeService as use_account needs it: its step now, its settings, and how often it started again."""
@@ -301,6 +416,19 @@ def test_the_dashboard_s_key_reaches_the_laptop():
     robot.on_robot_key = keys.append
     robot.on_message(b"J", json.dumps({"type": "robot_key", "key": "rdv1.new"}).encode())
     assert keys == ["rdv1.new"]
+
+
+def test_a_page_goes_to_her_screen_and_only_an_open_one_moves():
+    robot, wire, _ = body()
+    assert robot.show_page("down", 7) == "no_page_open" and not wire.json
+    assert robot.show_page("/today", 7) is None
+    assert wire.last("page") == {"type": "page", "go": "/today", "account": 7}
+    robot.on_message(b"J", b'{"type": "page", "open": true}')
+    assert robot.show_page("down", 7) is None and wire.last("page")["go"] == "down"
+    robot.on_message(b"J", b'{"type": "page", "open": false}')
+    assert robot.show_page("close", 7) == "no_page_open"
+    robot.caption("看著您吃藥", medicine=True, visit=True)
+    assert robot.show_page("/today", 7) == "medicine_first"
 
 
 @pytest.mark.parametrize("steps, waits", [([None], 0), (["CHECKIN"], 0), (["SEARCHING", "WATCHING", "AWAIT_FAMILY"], 3)])
@@ -384,9 +512,77 @@ def test_a_chat_begins_and_ends_with_a_wave_and_has_no_medicine_moments():
 
 def test_kebbi_is_told_what_to_show_when_it_comes_back():
     robot, wire, _ = body()
-    robot.wake(), robot.gesture("speak"), robot.express("joy"), robot.caption("您好")
+    robot.wake(), robot.gesture("speak"), robot.express("joy"), robot.caption("您好"), robot.look_at([.1, .4, .2, .2])
     wire.json.clear()
     robot.on_connect({})
     assert wire.last("look") == {"type": "look", "eyes": "awake", "mode": "speak", "mood": "joy", "caption": "您好",
-                                 "medicine": False, "visit": False, "still": True}
-    assert wire.last("mic") == {"type": "mic", "on": True}
+                                 "medicine": False, "visit": False, "arms_down": False, "still": True}
+    assert wire.last("mic") == {"type": "mic", "on": True} and wire.last("eyes") == {"type": "eyes", "at": [.6, 0]}
+
+
+# ── the robot's profile (device/*.json) ──────────────────────────────────
+def readable(node, at=""):
+    """Every value the code may read, by its dotted name ('facts' and 'notes' are for people)."""
+    return {name for key, value in node.items() if key not in ("_read_by", "facts", "notes")
+            for name in (readable(value, f"{at}{key}.") if isinstance(value, dict) else [f"{at}{key}"])}
+
+
+def test_every_robot_profile_has_the_same_values_and_says_how_to_find_each_unknown_one():
+    folder = Path(__file__).resolve().parents[1] / "device"
+    air = json.loads((folder / "kebbi-air.json").read_text("utf-8"))
+    for path in [p for p in folder.glob("*.json") if not p.name.endswith(".measured.json")]:
+        profile = json.loads(path.read_text("utf-8"))
+        assert readable(profile) == readable(air) and profile["id"] == path.stem, path.name
+        for name in readable(profile):
+            value = profile
+            for part in name.split("."):
+                value = value[part]
+            parts = name.split(".")
+            assert value is not None or any(".".join(parts[:n]) in profile["notes"] for n in range(1, len(parts) + 1)), \
+                (path.name, name)
+
+
+def test_a_robot_whose_neck_is_not_measured_moves_nothing(monkeypatch):
+    monkeypatch.setattr("host.robot.NECK_MEASURED", False)
+    robot, wire, _ = body(motion=True)
+    robot.set_still(False)
+    robot.wake()
+    robot.look(20, 5)
+    assert not robot.motion and robot._look["still"] is True and not [m for m in wire.json if m["type"] == "neck"]
+
+
+def test_the_kebbi_3_turns_her_neck_and_follows_no_face_yet():
+    import subprocess
+    import sys
+
+    code = ("from host.test_host import body; robot, wire, _ = body(motion=True); robot.look(40, 40); "
+            "print(robot.motion, robot.gaze_angles(.3, .6), wire.last('neck')['yaw'], wire.last('neck')['pitch'])")
+    out = subprocess.run([sys.executable, "-c", code], cwd=Path(__file__).resolve().parents[1], check=True,
+                         env={**os.environ, "MEDCARE_KEBBI_DEVICE": "kebbi-3"}, capture_output=True, text=True).stdout
+    assert out.split() == ["True", "None", "25.0", "10.0"]
+
+
+@pytest.mark.parametrize("robot", ["kebbi-air", "kebbi-3"])
+def test_every_emotion_fits_each_robot_and_a_low_arm_never_swings_far_inward(robot):
+    import subprocess
+    import sys
+
+    root = Path(__file__).resolve().parents[1]
+    code = """import sys; sys.path.insert(0, 'design'); import moves as v
+for m in v.M:
+    for keys in [m['keys']] + ([m['keys_in']] if v.IN and 'keys_in' in m else []): v.check(m, keys)
+low = [(0, (-20, -70, 5, 0), (-20, -70, 5, 0), (0, 0)), (1, (-20, -70, 5, -60), (-20, -70, 5, -60), (0, 0))]
+try: v.check(v.M[0], low); print('let through')
+except AssertionError as no: print(no.args[0][-1])"""
+    out = subprocess.run([sys.executable, "-c", code], cwd=root, env={**os.environ, "MEDCARE_KEBBI_DEVICE": robot},
+                         capture_output=True, text=True)
+    assert "a low arm inward hits her body" in out.stdout, out.stdout + out.stderr
+
+
+def test_the_subtitles_go_to_her_screen_in_traditional_characters_and_never_to_the_log(caplog):
+    robot, wire, _ = body()
+    robot.show_words("范奶奶，您有吃饭了吗？", "。我今天要吃什么药")
+    assert wire.last("words") == {"type": "words", "hers": "范奶奶，您有吃飯了嗎？", "yours": "我今天要吃什麼藥"}
+    robot.show_words("余爺爺，今天台北會下雨。", "OK, thank you")   # already Traditional, or no Chinese: untouched
+    assert wire.last("words") == {"type": "words", "hers": "余爺爺，今天台北會下雨。", "yours": "OK, thank you"}
+    assert "奶奶" not in caplog.text

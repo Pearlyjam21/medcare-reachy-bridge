@@ -33,6 +33,7 @@ SALT_BYTES = 16
 MAX_MESSAGE = 2_000_000
 MAX_HELLO = 4_096        # until the first message proves the key, nothing longer is read
 HELLO_SECONDS = 5.0
+PING, PONG = (b"J", b'{"type":"ping"}'), (b"J", b'{"type":"pong"}')
 SILENCE_SECONDS = 6.0    # Kebbi sends a ping every 2 s: nothing for this long means the link is dead
 
 
@@ -165,7 +166,10 @@ class KebbiLink:
             log.info("Kebbi connected from %s (app %s)", address[0], hello.get("version"))
             self._on_connect(hello)
             while True:
-                self._on_message(*channel.receive())
+                kind, payload = channel.receive()
+                if (kind, payload) == PING:
+                    channel.send(*PONG)   # so Kebbi notices a dead link too (Link.java, SILENCE_MS)
+                self._on_message(kind, payload)
         except (OSError, ValueError) as exc:   # LinkClosed, a timeout, a reset, a hello that is no JSON
             if not self._closing.is_set():
                 log.info("Kebbi link from %s ended: %s", address[0], exc or type(exc).__name__)

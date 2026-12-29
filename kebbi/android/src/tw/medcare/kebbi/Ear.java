@@ -7,15 +7,31 @@ import android.media.audiofx.AcousticEchoCanceler;
 import android.util.Log;
 import java.util.function.Consumer;
 
-/** The microphone as 20 ms blocks of PCM16 mono 16 kHz, with Android's echo canceller, so 小慈 does not hear herself. */
+/** The microphone as 20 ms blocks of PCM16 mono 16 kHz, with Android's echo canceller, so 小慈 does not hear herself.
+ *  Which recording source gives that is the profile's (microphone.source). KEBBI 3: which source carries its 4-microphone
+ *  array's cleaned-up sound is measured first (PORT.md); VOICE_RECOGNITION, MIC and UNPROCESSED are the ones to try. */
 final class Ear {
     static final int RATE = 16000;
     private static final int BLOCK = RATE / 50 * 2;
 
     private final Consumer<byte[]> sound;
+    private final int source;
     private volatile Thread running;
 
-    Ear(Consumer<byte[]> sound) { this.sound = sound; }
+    Ear(Consumer<byte[]> sound, Profile body) {
+        this.sound = sound;
+        source = source(body.microphone);
+    }
+
+    private static int source(String name) {
+        switch (name) {
+            case "VOICE_COMMUNICATION": return MediaRecorder.AudioSource.VOICE_COMMUNICATION;
+            case "VOICE_RECOGNITION": return MediaRecorder.AudioSource.VOICE_RECOGNITION;
+            case "MIC": return MediaRecorder.AudioSource.MIC;
+            case "UNPROCESSED": return MediaRecorder.AudioSource.UNPROCESSED;
+            default: throw new IllegalArgumentException("device.json: no microphone source called " + name);
+        }
+    }
 
     synchronized void open() {
         if (running != null) return;
@@ -40,7 +56,7 @@ final class Ear {
             try {
                 int size = Math.max(BLOCK * 10, AudioRecord.getMinBufferSize(RATE, AudioFormat.CHANNEL_IN_MONO,
                         AudioFormat.ENCODING_PCM_16BIT));
-                mic = new AudioRecord(MediaRecorder.AudioSource.VOICE_COMMUNICATION, RATE,
+                mic = new AudioRecord(source, RATE,
                         AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, size);
                 if (AcousticEchoCanceler.isAvailable()) {
                     echo = AcousticEchoCanceler.create(mic.getAudioSessionId());
