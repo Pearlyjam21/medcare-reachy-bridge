@@ -263,6 +263,22 @@ def test_no_answer_within_120_s_says_family_no_answer_then_goes_on(checkin, afte
         assert h.clips.played[-1] == "wind_down" and h.slot.result == "completed"
 
 
+def test_a_patient_who_confirms_alone_never_hears_that_family_is_asked(monkeypatch):
+    monkeypatch.setattr(session_module, "_simplified", lambda text: text.replace("請", "请"))
+    task = make_task([dose(1)])
+    task["lines"] = {"intake_low": {"zh-TW": "請您按確認", "en": "Please confirm"}, "family_no_answer": {"zh-TW": "我在等您"}}
+    h = Harness(task, speaker=True)
+    h.find_patient()
+    h.verify_and_prompt()
+    h.see(identity_status="verified", candidate=UNCERTAIN)
+    h.tick()
+    assert h.speaker.said == ["请您按確認"]
+    h.tick()
+    h.app.answer(1, "expired")
+    h.tick(3.0)
+    assert h.speaker.said[1:] == ["我在等您"]
+
+
 def test_expired_says_family_no_answer_at_once(tmp_path):
     h = waiting(speaker=True)
     h.lines.files["family_no_answer"] = (tmp_path / "family_no_answer.wav", "k1")

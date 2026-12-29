@@ -1622,7 +1622,7 @@ class SlotSession:
             await self._cheer()
             if self.stop_reason is not None:
                 return
-        text = self._line(INTAKE_LINES[line_id])
+        text = self._line(self._own_words(line_id) or INTAKE_LINES[line_id])
         if await self._play_line(line_id, text):
             return
         if self.language == "zh-TW":
@@ -2245,6 +2245,12 @@ class SlotSession:
     def _line(self, lines: dict) -> str:
         return lines.get(self.language, lines["zh-TW"])
 
+    def _own_words(self, line_id: str) -> dict | None:
+        """The server's words of a line that differs for this patient (task["lines"], 29 Dec 2026: no family linked, so
+        the patient confirms their own dose), in the characters Matcha reads. The kept copy already says them."""
+        words = (self.task.get("lines") or {}).get(line_id)
+        return {language: _simplified(text) for language, text in words.items()} if words else None
+
     async def _answer_pause(self) -> None:
         """The moment the VAD hears the patient pause, while SenseVoice is still decoding their words, Reachy says
         「嗯」 and starts thinking. Once per pause, and only for words said since Reachy last spoke: words said while
@@ -2490,6 +2496,8 @@ class SlotSession:
         """One of the wait's lines: its kept copy in the live voice, else Matcha in a Chinese slot (it speaks
         Mandarin only; in English only the kept copy plays). A failed synthesis leaves Reachy silent (logged), never
         stops the slot."""
+        own = self._own_words(line_id)
+        text = self._line(own) if own else text
         if await self._play_line(line_id, text) or self.language != "zh-TW":
             return
         try:

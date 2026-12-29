@@ -275,6 +275,7 @@ the new ones.
 
 ## Status
 
+- **0.18.52** (29 Dec 2026): for a patient with no family linked, who confirms their own doses on their own LINE, 小慈 shows (and without the kept copy says) the server's words of her lines about the confirmation (the task's `lines`) instead of 「我請家人確認」 (`bridge/session.py` `_own_words`). Not tried on the robot yet.
 - **0.18.51** (28 Dec 2026): after the pill 小慈 no longer waits up to 2 minutes for family: when the server says family's answer in the live chat (the task's `family_answer`), she says 「我在等待家人確認，請先不要再吃一次喔。」 and the chat starts at once (`bridge/session.py` `_answer_comes_in_chat`). Without a live chat she waits as before.
 - **0.18.50** (28 Dec 2026): subtitles for a body with a screen (`robot.show_words`, only Kebbi's program has one): in a live chat the server's `words`, else her own lines, the clips' texts and the patient's words as the listener heard them (`bridge/subtitles.py`). On Reachy nothing changes. Not tried on the robot yet.
 - **0.18.49** (28 Dec 2026): a body with a screen (`robot.show_page`, only Kebbi's program has one) says `pages` in the chat's start message and shows the server's `page` messages; it answers `page_result`. On Reachy nothing changes. Not tried on the robot yet.
