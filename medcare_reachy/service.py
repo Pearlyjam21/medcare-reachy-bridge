@@ -53,6 +53,7 @@ STEP_TEXT = {
     "MEAL_ANSWER": "Listening for the answer to the meal question.",
     "MED_PROMPT": "Asking the patient to take a medicine.",
     "WATCHING": "Watching the patient take a medicine.",
+    "DOSE_ANSWER": "Listening for whether the medicine was swallowed.",
     "AWAIT_FAMILY": "Waiting for family's answer on LINE.",
     "CHECKIN": "Chatting with the patient.",
     "WIND_DOWN": "Finishing the reminder.",

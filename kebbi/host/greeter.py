@@ -2,12 +2,15 @@
 
 The user's rules:
 - somebody she knows: hello by name, then she listens a few seconds; an answer starts a chat without her name;
-- the same person again only after AWAY_SECONDS out of her view;
+- whoever goes out of her view and comes in again is called by name again, also during a chat (29 Dec 2026; before that
+  only after 30 minutes away): away is AWAY_SECONDS of looking without seeing them;
 - a stranger: she asks their name, and after a yes saves name and face in the face service with the label `guest`;
 - the patient's own chat (their memory and medicine) only when nobody else is in the picture from the hello to the
   answer: in a group nobody can tell who answered, so it is a visitor's chat;
-- everybody she knows there gets a hello before an answer starts a chat, since she greets nobody during one; after a
-  visit or a chat only the one who had it counts as greeted (27 Dec 2026);
+- everybody she knows there gets a hello before an answer starts a chat; after a visit or a chat only the one who had it
+  counts as greeted (27 Dec 2026);
+- during a chat she goes on looking (29 Dec 2026): the server hears whom she knows there now, and says the hello itself
+  between two turns (_in_chat). No picture during a medicine visit, a call or a page on her screen;
 - pictures go to the face service only while a face is near her (this laptop looks first, FaceFinder).
 
 The face service only says whose name she says. Logging in, the patient's identity and every dose stay with the MedCare
@@ -36,7 +39,9 @@ from host.robot_app import ROBOT_APP
 
 log = logging.getLogger("kebbi.greeter")
 
-AWAY_SECONDS = 30 * 60.0          # the user's choice: out of view this long before the next hello
+AWAY_SECONDS = 5.0                # looked for and not seen this long: somebody has left, and their next hello is due.
+                                  # Shorter, a head turned away for a moment would be greeted again
+COUNTED_SECONDS = 1.0             # of that, one look counts this much at most: a time she did not look is no absence
 NEAR = 0.12                       # a face this high in the picture (1 = all of it) stands in front of her: about 1.5 m
 KNOWN_NEAR = 0.085                # somebody she knows gets a hello from about 2 m. No further: the face service does not
                                   # look at faces under 40 of the picture's 480 lines
@@ -46,7 +51,6 @@ LOOK_SECONDS = 0.3                # with somebody she has not settled yet,
 SETTLED_LOOK_SECONDS = 0.7        # and else, also while she speaks or listens. No longer: the face service gives a face
                                   # a new number after 1.2 s without a picture (measured 27 Dec 2026; 1.0 s is fine)
 PICTURE_FRESH_SECONDS = 1.0
-GONE_SECONDS = 8.0                # a face not seen for this long has left
 ACCEPT, STRANGER = 0.5, 0.3       # the face service's own limits: known from 0.5, a stranger below 0.3. In between she
 KNOWN_LOOKS, STRANGER_LOOKS = 2, 5   # never guesses. Looks in a row that say the same before she speaks
 UNSURE_SECONDS = 6.0              # neither known nor a stranger this long: she asks the name, and saves nothing
@@ -105,11 +109,13 @@ class Track:
     seen_at: float
     looks: int = 1
     settled: bool = False         # greeted, asked, or there since a visit
+    who: int | None = None        # the last person it was known as
 
 
 @dataclass
 class Person:
-    seen_at: float
+    seen_at: float                # by Greeter._watched
+    name: str
     greeted: bool = False
 
 
@@ -239,6 +245,9 @@ class MedCare:
         self._post("chat", kind=kind, name=name, audio=base64.b64encode(pcm).decode(), patient=patient,
                    patient_greeted=patient_greeted, request_id=str(uuid.uuid4()))
 
+    def here(self, people: list[dict]) -> None:
+        self._post("here", people=people)
+
 
 class Ear:
     """One answer: from shortly before the first word until it is quiet. `put` is the link's thread."""
@@ -302,10 +311,12 @@ class Greeter:
         self._strangers_from = self._quiet_until = self._visit_until = float("-inf")
         self._refused = self._was_busy = False
         self._chatted: int | None = None        # whose visit or chat has just ended (their face's track)
-        self._own_chat = False                  # it began with her hello: whom she knew there has had one
+        self._own_chat = False                  # it began with her hello, or she looked during it: whom she knew has had one
         self._faces: list[Face] = []            # in front of her at the last look
         self._told: dict[tuple, float] = {}     # what the log said about whom, and when (_why_not)
         self._looked_at = float("-inf")
+        self._watched = 0.0                     # how long she has looked, altogether
+        self._reported: set | None = None       # whom the server knows to be there in this chat
 
     # ── settings ─────────────────────────────────────────────────────────
     def _save(self) -> None:
@@ -365,10 +376,17 @@ class Greeter:
         return TROUBLE_SECONDS
 
     def busy(self) -> bool:
-        """A visit, a chat or a call is on (or its end hands over to one), or Kebbi is away."""
+        """A visit, a chat or a call is on (or its end hands over to one), somebody uses a page on her screen, or Kebbi is
+        away."""
         runner = self.runner()
         return (runner is None or runner.slot is not None or getattr(runner, "handoff_at", None) is not None
-                or not self.robot.link.connected)
+                or self.robot.page_open or not self.robot.link.connected)
+
+    def chatting(self) -> bool:
+        """A live chat is on, and not its medicine part, a call or a page."""
+        slot = getattr(self.runner(), "slot", None)
+        return (getattr(slot, "live", None) is not None and getattr(slot, "state", None) == "CHECKIN"
+                and not self.robot.page_open and self.robot.link.connected)
 
     def may_listen(self) -> bool:
         """The microphone switch, the consent and the wake call's switch: the robot app's own answer for her name."""
@@ -380,7 +398,10 @@ class Greeter:
             return 1.0
         if not self._ready():
             return TROUBLE_SECONDS
-        if self.busy():
+        chat = self.chatting()
+        if not chat:
+            self._reported = None
+        if self.busy() and not chat:
             if getattr(self.runner(), "slot", None) is not None:   # not: Kebbi was away
                 self._was_busy = True
                 self._tell("she greets nobody now", "a visit or a chat is on")
@@ -388,9 +409,12 @@ class Greeter:
             return 0.5
         if self._was_busy:
             self._was_busy, self._chatted = False, None
-            self._visit_until = self.clock() + AFTER_VISIT_SECONDS
+            # As a chat opens, too, whoever has it is there already; within AWAY_SECONDS nobody can have come in again
+            self._visit_until = self.clock() + (AWAY_SECONDS if chat else AFTER_VISIT_SECONDS)
         if self.clock() >= self._visit_until:
-            self._own_chat = False
+            self._own_chat = chat   # during one, too, whom she knows there gets a hello
+        if chat:
+            return self._in_chat()
         self._around = set()
         faces = self._look()
         self.problem = None
@@ -402,6 +426,27 @@ class Greeter:
         if not faces:
             return EMPTY_LOOK_SECONDS
         return SETTLED_LOOK_SECONDS if all(self.tracks[face.track].settled for face in faces) else LOOK_SECONDS
+
+    def _in_chat(self) -> float:
+        """One look during a chat. Only the server speaks then: it hears whom she knows there whenever that changes, and who
+        of them has just come in."""
+        came = {face.person for face in self._look() if self._due(face, largest=False) == "hello"}
+        self.problem = None
+        here = {number for number, person in self.people.items()
+                if (person.greeted or number in came) and self._watched - person.seen_at < AWAY_SECONDS}
+        if came or here != self._reported:
+            try:
+                self.server.here([{"name": self.people[number].name, "patient": self.is_patient(number),
+                                   "came": number in came} for number in here])
+            except Refused as why:
+                if str(why) != "no_chat":
+                    raise
+                return SETTLED_LOOK_SECONDS   # it is about to begin, or over: told at the next look
+            self._reported = here
+            for number in came:
+                self.people[number].greeted = True
+                log.info("[GREETER] person %s came into the chat", number)
+        return SETTLED_LOOK_SECONDS
 
     def _ready(self) -> bool:
         if not self.settings["key"] or not self.settings["url"]:
@@ -437,17 +482,17 @@ class Greeter:
 
     def _look(self) -> list[Face]:
         """The faces in front of her now, the largest first. Without one near, the picture stays on this laptop."""
-        now, self._faces = self.clock(), []
+        now, last, self._faces = self.clock(), self._looked_at, []
         self._looked_at = now
-        self.tracks = {k: t for k, t in self.tracks.items() if now - t.seen_at < GONE_SECONDS}
+        self.tracks = {k: t for k, t in self.tracks.items() if now - t.seen_at < AWAY_SECONDS}
         jpeg, at = self.robot.picture()
         fresh = jpeg is not None and now - at <= PICTURE_FRESH_SECONDS
         if not fresh:
             self._tell("she sees nobody", "no new picture from Kebbi's camera")
-        if not fresh or not any(high >= FOUND_NEAR for high in self.find(jpeg)):
             self._box = None
             return []
-        every = self.faces.look(jpeg)
+        every = self.faces.look(jpeg) if any(high >= FOUND_NEAR for high in self.find(jpeg)) else []
+        self._watched += min(now - last, COUNTED_SECONDS)
         self._around |= {(face.track, face.person) for face in every}
         faces = sorted((f for f in every if f.box[3] >= f.near_from), key=lambda f: -f.box[2] * f.box[3])
         self._box = next((face.box for face in faces if face.track == self._facing), None)
@@ -459,6 +504,9 @@ class Greeter:
             if self.guest is not None and face.track == self.guest.track:
                 self._picture(jpeg, face, every, now)
         for face in every:
+            track = self.tracks.get(face.track)
+            if track is not None and track.who is not None:   # turned away or further off now, but still there
+                track.seen_at, self.people[track.who].seen_at = now, self._watched
             self._why_not(face, face in faces, now)
         self._faces = faces
         return faces
@@ -501,10 +549,10 @@ class Greeter:
         if now < self._visit_until and (face.track == self._chatted or self.is_patient(face.person)):
             track.settled = True
         if verdict == "known":
-            person = self.people.setdefault(face.person, Person(now))
-            if now - person.seen_at >= AWAY_SECONDS:
+            person = self.people.setdefault(face.person, Person(self._watched, face.name))
+            if self._watched - person.seen_at >= AWAY_SECONDS:
                 person.greeted = False
-            person.seen_at = now
+            person.seen_at, person.name, track.who = self._watched, face.name, face.person
             person.greeted = track.settled = person.greeted or track.settled
         elif verdict == "stranger" and self._refused and now < self._strangers_from:
             self._strangers_from = max(self._strangers_from, now + REFUSED_GAP_SECONDS)
@@ -641,7 +689,9 @@ class Greeter:
             person = None
         if person is None:
             return False
-        self.people[person] = Person(self.clock(), greeted=True)
+        self.people[person] = Person(self._watched, name, greeted=True)
+        if self.guest.track in self.tracks:
+            self.tracks[self.guest.track].who = person   # still there, until the service knows them
         self._strangers_from = float("-inf")   # the next stranger may be asked at once
         log.info("[GREETER] saved a guest: person %s of the face service", person)
         return True
@@ -679,7 +729,7 @@ class Greeter:
         """The patient has had their hello, so the server says none when they come into a visitor's chat."""
         person = self.settings["patient"]
         known = self.people.get(person) if self.is_patient(person) else None
-        return known is not None and known.greeted and self.clock() - known.seen_at < AWAY_SECONDS
+        return known is not None and known.greeted and self._watched - known.seen_at < AWAY_SECONDS
 
     # ── her voice and her ears ───────────────────────────────────────────
     def _say(self, kind: str, name: str | None) -> bool:

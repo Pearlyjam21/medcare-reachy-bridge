@@ -57,11 +57,16 @@ CHAT_LOG_SECONDS = 5.0        # one [FOLLOW] line per turn at most this often (t
 CHAT_STOP_WAIT_SECONDS = 1.0  # start() and stop() (the session's loop) wait at most this long for an update under way
 
 
+def patient_box(latest: dict) -> list | None:
+    """The verified patient's face (`target_box`), else None: the only one she looks at while medicine is given."""
+    return latest.get("target_box") if latest.get("identity_status") == "verified" else None
+
+
 def chat_box(latest: dict) -> list | None:
     """Whose face the chat looks at (0.18.46): the guest the server says 小慈 greets or asks (`look_box`), else the
     verified patient (`target_box`), else None. The one reader of `look_box`: a dose watch, identity, the emotion and
     seen_at know only the patient's box."""
-    return latest.get("look_box") or (latest.get("target_box") if latest.get("identity_status") == "verified" else None)
+    return latest.get("look_box") or patient_box(latest)
 
 
 class ChatFollower:

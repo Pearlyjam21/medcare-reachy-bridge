@@ -269,10 +269,10 @@ def test_the_first_utterance_goes_to_the_server_first_and_only_what_it_says_is_k
     voice.start()
     try:
         voice.set_active(True, mode="meal")
-        assert voice.meal_heard() is None and not voice.answer_begun()
+        assert voice.answer_heard() is None and not voice.answer_begun()
         speak(voice, mic)
-        assert wait_for(lambda: voice.meal_heard() is not None)
-        assert voice.meal_heard() == ("not_eaten", "cloud") and voice.answer_begun()
+        assert wait_for(lambda: voice.answer_heard() is not None)
+        assert voice.answer_heard() == ("not_eaten", "cloud") and voice.answer_begun()
         assert asked == [(VAD_WINDOW * 2, "zh-TW")] and local == []   # never the local Whisper as well
     finally:
         voice.stop()
@@ -292,8 +292,8 @@ def test_a_failed_cloud_transcription_falls_back_to_the_local_whisper(tmp_path, 
     try:
         voice.set_active(True, mode="meal")
         speak(voice, mic)
-        assert wait_for(lambda: voice.meal_heard() is not None)
-        assert voice.meal_heard() == ("eaten", "local") and local == [VAD_WINDOW * 2]
+        assert wait_for(lambda: voice.answer_heard() is not None)
+        assert voice.answer_heard() == ("eaten", "local") and local == [VAD_WINDOW * 2]
     finally:
         voice.stop()
 
@@ -304,8 +304,8 @@ def test_without_a_server_client_the_local_whisper_decodes(tmp_path):
     try:
         voice.set_active(True, mode="meal")
         speak(voice, mic)
-        assert wait_for(lambda: voice.meal_heard() is not None)
-        assert voice.meal_heard() == ("not_eaten", "local")
+        assert wait_for(lambda: voice.answer_heard() is not None)
+        assert voice.answer_heard() == ("not_eaten", "local")
     finally:
         voice.stop()
 
@@ -327,8 +327,8 @@ def test_a_transcription_that_fails_altogether_is_no_answer_and_the_listener_goe
     try:
         voice.set_active(True, mode="meal")
         speak(voice, mic)
-        assert wait_for(lambda: voice.meal_heard() is not None)
-        assert voice.meal_heard() == (None, "local")
+        assert wait_for(lambda: voice.answer_heard() is not None)
+        assert voice.answer_heard() == (None, "local")
         voice.set_active(False)
         voice.set_active(True)   # the thread still listens: "done" hears the claim as before
         speak(voice, mic)
@@ -344,11 +344,11 @@ def test_only_the_first_utterance_is_the_answer(tmp_path):
     try:
         voice.set_active(True, mode="meal")
         speak(voice, mic)
-        assert wait_for(lambda: voice.meal_heard() is not None)
+        assert wait_for(lambda: voice.answer_heard() is not None)
         speak(voice, mic)
         assert wait_for(lambda: not mic.chunks)
         time.sleep(0.1)
-        assert voice.meal_heard() == (None, "cloud")
+        assert voice.answer_heard() == (None, "cloud")
     finally:
         voice.stop()
 
@@ -365,7 +365,7 @@ def test_the_answer_has_begun_once_the_voice_detector_hears_speech(tmp_path):
         vad.speech = True
         mic.chunks = [np.zeros(VAD_WINDOW, np.float32)]
         assert wait_for(voice.answer_begun)
-        assert voice.meal_heard() is None
+        assert voice.answer_heard() is None
     finally:
         voice.stop()
 
@@ -376,11 +376,11 @@ def test_a_new_listening_period_or_another_mode_forgets_the_answer(tmp_path):
     try:
         voice.set_active(True, mode="meal")
         speak(voice, mic)
-        assert wait_for(lambda: voice.meal_heard() is not None)
+        assert wait_for(lambda: voice.answer_heard() is not None)
         voice.set_active(False, mode="done")
-        assert voice.meal_heard() is None and not voice.answer_begun()
+        assert voice.answer_heard() is None and not voice.answer_begun()
         voice.set_active(True, mode="meal")
-        assert voice.meal_heard() is None
+        assert voice.answer_heard() is None
     finally:
         voice.stop()
 
@@ -401,7 +401,7 @@ def test_an_answer_decoded_after_the_window_closed_is_dropped(tmp_path):
         assert wait_for(lambda: not mic.chunks)
         time.sleep(0.1)
         voice.set_active(True, mode="meal")
-        assert voice.meal_heard() is None and voice.heard_since(0) is None
+        assert voice.answer_heard() is None and voice.heard_since(0) is None
     finally:
         voice.stop()
 
@@ -410,12 +410,12 @@ def test_an_answer_decoded_after_the_window_closed_is_dropped(tmp_path):
 QUESTION = "王小明，您有吃饭了吗？"   # what the session tells the listener Reachy asked (Matcha's words)
 
 
-def meal_listener(tmp_path, words, spoken=QUESTION):
-    """A listener in "meal" mode (the local Whisper only, on a fake clock at 100 s) that has just heard Reachy ask
+def meal_listener(tmp_path, words, spoken=QUESTION, mode="meal"):
+    """A listener in `mode` (the local Whisper only, on a fake clock at 100 s) that has just heard Reachy ask
     the question: it listens again MUTE_TAIL_SECONDS later."""
     voice, mic, vad, clock = chat_listener(tmp_path, words)
     voice.start()
-    voice.set_active(True, mode="meal")
+    voice.set_active(True, mode=mode)
     voice.hold()
     voice.note_spoken(spoken)
     voice.release()
@@ -429,8 +429,8 @@ def test_an_answer_right_after_the_question_is_heard_after_the_chats_short_tail(
         assert voice.listening_since() == 100.0 + MUTE_TAIL_SECONDS < 100.0 + DONE_MUTE_TAIL_SECONDS
         clock[0] += MUTE_TAIL_SECONDS
         speak(voice, mic)
-        assert wait_for(lambda: voice.meal_heard() is not None)
-        assert voice.meal_heard() == ("not_eaten", "local") and vad.fed == 4
+        assert wait_for(lambda: voice.answer_heard() is not None)
+        assert voice.answer_heard() == ("not_eaten", "local") and vad.fed == 4
     finally:
         voice.stop()
 
@@ -443,10 +443,10 @@ def test_the_question_heard_back_is_dropped_and_the_window_goes_on(tmp_path, ech
         speak(voice, mic)
         assert wait_for(lambda: not mic.chunks)
         time.sleep(0.1)
-        assert voice.meal_heard() is None and not voice.answer_begun()   # still waiting for the patient
+        assert voice.answer_heard() is None and not voice.answer_begun()   # still waiting for the patient
         speak(voice, mic)
-        assert wait_for(lambda: voice.meal_heard() is not None)
-        assert voice.meal_heard() == ("not_eaten", "local")
+        assert wait_for(lambda: voice.answer_heard() is not None)
+        assert voice.answer_heard() == ("not_eaten", "local")
     finally:
         voice.stop()
 
@@ -461,8 +461,8 @@ def test_an_answer_that_sounds_like_the_question_is_kept(tmp_path, spoken, words
     try:
         clock[0] += MUTE_TAIL_SECONDS
         speak(voice, mic)
-        assert wait_for(lambda: voice.meal_heard() is not None)
-        assert voice.meal_heard() == (answer, "local")
+        assert wait_for(lambda: voice.answer_heard() is not None)
+        assert voice.answer_heard() == (answer, "local")
     finally:
         voice.stop()
 

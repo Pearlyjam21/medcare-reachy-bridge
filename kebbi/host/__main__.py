@@ -115,9 +115,9 @@ class Visit:
         if step == "SLEEP":
             step = None
         latest = runner.stream.latest if slot is not None else None
-        # Whom a chat looks at is the robot app's rule. One before 0.18.46 does not say it: her eyes stay in the middle.
+        # Whom she looks at is the robot app's rule. One before 0.18.53 does not say it: her eyes stay in the middle.
         greeted = self.greeter.face() if slot is None and self.greeter is not None else None
-        robot.look_at(slot.chat_face() if hasattr(slot, "chat_face") else greeted)
+        robot.look_at(slot.eyes_face() if hasattr(slot, "eyes_face") else greeted)
         doses, outcomes = getattr(slot, "doses", None) or [], dict(getattr(slot, "outcomes", {}))
         robot.show(arms_down=arms_down(step, doses, outcomes))   # before the emotion that comes with the step
         for what, emotion in self.moments.see(now, step, bool(doses), latest, outcomes, robot.cheered_at):

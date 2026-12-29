@@ -813,7 +813,7 @@ def test_a_finished_word_or_meal_answer_from_nobody_in_view_is_never_heard(tmp_p
         assert wait_for(lambda: vad.fed == 4 and not vad.segments)
         assert wait_for(lambda: not voice.answer_begun())
         assert texts == [] and cloud == [] and segments == []
-        assert voice.heard_since(0) is None and voice.heard_pause() is None and voice.meal_heard() is None
+        assert voice.heard_since(0) is None and voice.heard_pause() is None and voice.answer_heard() is None
     finally:
         voice.stop()
 
@@ -1151,7 +1151,7 @@ def test_transcription_failure_is_no_text_and_worker_keeps_listening(tmp_path, c
         if mode == "chat":
             assert voice.heard_pause() is None
         if mode == "meal":
-            assert voice.meal_heard() == (None, "local")
+            assert voice.answer_heard() == (None, "local")
             voice.set_active(False)
             voice.set_active(True)   # the unanswered meal ends; done listening still works
         mic.chunks = [np.zeros(VAD_WINDOW * 4, np.float32)]

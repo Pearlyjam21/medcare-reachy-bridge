@@ -332,12 +332,12 @@ def seen_by(slot):
     return [m["at"] for m in wire.json if m["type"] == "eyes"]
 
 
-def test_her_eyes_go_where_the_chat_looks_and_nowhere_with_an_older_robot_app():
+def test_her_eyes_go_where_the_robot_app_says_and_nowhere_with_an_older_robot_app():
     class Slot:
         state, doses, outcomes = "CHECKIN", [], {}
 
     assert seen_by(Slot()) == [] == seen_by(None)
-    Slot.chat_face = lambda self: [.1, .4, .2, .2]
+    Slot.eyes_face = lambda self: [.1, .4, .2, .2]
     assert seen_by(Slot()) == [[.6, 0]]
 
 
@@ -366,12 +366,12 @@ def test_her_arms_stay_down_from_the_prompt_until_the_last_dose_is_seen():
     assert down()[-1] is False   # she may cheer
 
 
-def test_the_robot_app_says_whose_face_the_chat_looks_at():
+def test_the_robot_app_says_whose_face_she_looks_at():
     """The one owner of whom to look at: Kebbi's program never reads the server's boxes by itself."""
     from medcare_reachy.bridge.session import SlotSession
 
-    if not hasattr(SlotSession, "chat_face"):
-        pytest.skip("a robot app before 0.18.46")
+    if not hasattr(SlotSession, "eyes_face"):
+        pytest.skip("a robot app before 0.18.53")
     for path in Path(__file__).parent.glob("*.py"):
         if path.name != "test_host.py":
             assert "look_box" not in path.read_text("utf-8") and "target_box" not in path.read_text("utf-8"), path.name

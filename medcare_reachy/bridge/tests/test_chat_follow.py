@@ -1349,7 +1349,10 @@ def test_never_while_searching_prompting_watching_or_waiting_for_family():
     assert h.slot.state == "WATCHING" and spy.events == []
     h.see(identity_status="verified", target_box=BOX, look_box=GUEST)
     step(h)                                                                             # the task too: nothing
-    assert spy.events == [] and h.slot.chat_face() is None                              # nor Kebbi's eyes
+    assert spy.events == [] and h.slot.chat_face() is None
+    assert h.slot.eyes_face() == BOX                    # Kebbi's eyes: the patient, never somebody else in view
+    h.see(identity_status="mismatch", target_box=None, look_box=GUEST)
+    assert h.slot.eyes_face() is None
     robot2, spy2 = spied()
     h2 = waiting(robot=robot2, chat_follow=spy2)
     for _ in range(5):

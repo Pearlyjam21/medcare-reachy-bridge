@@ -1,0 +1,42 @@
+# 小慈's program for kebbi-003 (a second Kebbi 3, the team's), beside MedCare on the same server. Its own project: MedCare's compose files and its
+# nightly update never touch it. Kebbi reaches it over Tailscale, which runs in a container with a network of its own,
+# so nothing else on this shared computer can be reached that way. No port is published.
+name: medcare-kebbi-003
+
+services:
+  tailscale:
+    image: tailscale/tailscale:v1.106.6
+    hostname: xiaoci-server-3
+    restart: unless-stopped
+    init: true
+    # The daemon itself, not the image's own start script: that one gives up after 60 s without a sign-in or without
+    # internet, and its restart would leave 小慈's program without a network. Sign in once (README):
+    #   docker compose exec tailscale tailscale up --hostname=xiaoci-server-3 --accept-dns=false
+    entrypoint: ["tailscaled", "--state=/var/lib/tailscale/tailscaled.state", "--socket=/var/run/tailscale/tailscaled.sock"]
+    cap_add: [NET_ADMIN]
+    devices: ["/dev/net/tun:/dev/net/tun"]
+    volumes: ["./tailscale:/var/lib/tailscale"]
+    networks: [medcare]
+    extra_hosts: ["${FACE_SERVICE:?name:address of the face service, in .env beside this file}"]   # the face database (Tailscale's own names are off here)
+
+  xiaoci:
+    image: medcare-kebbi3:20261229   # the same program and body as the Kebbi 3's (~/medcare-kebbi3 builds it)
+    environment: {MEDCARE_KEBBI_DEVICE: kebbi-3}
+    restart: unless-stopped
+    init: true
+    network_mode: "service:tailscale"
+    depends_on:
+      tailscale: {condition: service_started, restart: true}
+    volumes: ["./home:/kebbi/home"]   # the robot key, the link key, the voice models: never in git
+    mem_limit: 3g
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8043/api/status', timeout=4)"]
+      interval: 30s
+      timeout: 6s
+      start_period: 40s
+    logging: {driver: json-file, options: {max-size: "10m", max-file: "5"}}
+
+networks:
+  medcare:
+    name: medcareai2_default
+    external: true

@@ -51,7 +51,7 @@ class Server:
 
     def __init__(self):
         self.said, self.chats, self.understood, self.asked = [], [], [], []
-        self.token, self.refuse = "robot-1", {}
+        self.token, self.refuse, self.told = "robot-1", {}, []
 
     def settings(self):
         return {"app_url": "http://server.test", "device_token": self.token, "language": "zh-TW"}
@@ -71,6 +71,12 @@ class Server:
             raise Refused(self.refuse["chat"])
         self.chats.append((kind, name, patient))
         self.patient_greeted = patient_greeted
+
+    def here(self, people):
+        if "here" in self.refuse:
+            raise Refused(self.refuse["here"])
+        self.told.append(sorted((one["name"], one["came"]) for one in people))
+        self.patients = [one["name"] for one in people if one["patient"]]
 
 
 class Voices:
@@ -123,15 +129,29 @@ def world(tmp_path):
 
 
 # ── whom she knows ───────────────────────────────────────────────────────
-def test_somebody_she_knows_gets_one_hello_until_they_were_away_for_30_minutes(world):
+def test_whoever_goes_out_and_comes_in_again_is_called_by_name_every_time(world):
     world.go(60, [known(5, "小明")])
     assert world.server.said == [("hello", "小明")]
-    world.go(29 * 60, [])
+    world.go(3, [])                                           # behind somebody for a moment
     world.go(60, [known(5, "小明", track=9)])
-    assert len(world.server.said) == 1                       # 29 minutes away
-    world.go(31 * 60, [])
-    world.go(60, [known(5, "小明", track=10)])
-    assert world.server.said == [("hello", "小明")] * 2
+    assert len(world.server.said) == 1
+    for times in (2, 3, 4):
+        world.go(g.AWAY_SECONDS + 1.5, [])
+        world.go(30, [known(5, "小明", track=9)])             # also when the service gives them their old number
+        assert world.server.said == [("hello", "小明")] * times
+
+
+def test_a_turned_head_and_a_time_she_did_not_look_are_no_absence(world):
+    world.go(20, [known(5, "小明")])
+    world.go(60, [Face([0.4, 0.3, 0.2, 0.3], 5, None, "", 0.4, "pending")])   # the same face, not recognisable now
+    world.go(20, [known(5, "小明")])
+    world.go(60, [Face([0.4, 0.3, 0.03, 0.06], 5, None, "", 0.4, "pending")])   # or too far away
+    world.go(20, [known(5, "小明")])
+    world.wire.connected = False
+    world.go(60)
+    world.wire.connected = True
+    world.go(20)
+    assert world.server.said == [("hello", "小明")]
 
 
 def test_somebody_who_stays_is_never_greeted_twice(world):
@@ -305,6 +325,81 @@ def test_a_name_the_server_cannot_say_does_not_stop_her_from_greeting_others(wor
     assert world.server.said == [("hello", "小華")]
 
 
+# ── during a chat ────────────────────────────────────────────────────────
+@pytest.fixture
+def chat(world):
+    """小明 has been greeted, and a live chat is on."""
+    world.go(20, [known(5, "小明")])
+    world.runner.slot = types.SimpleNamespace(state="CHECKIN", live=None)
+    world.go(2)
+    world.runner.slot.live = object()
+    world.faces.looks = 0
+    return world
+
+
+def test_in_a_chat_she_goes_on_looking_and_the_server_hears_who_comes_in_and_who_left(chat):
+    chat.go(20)
+    assert 20 / 1.1 < chat.faces.looks < 20 / 0.6 and chat.server.told == [[("小明", False)]]
+    chat.go(20, [known(5, "小明"), known(6, "小華", x=0.7)])
+    assert chat.server.told[1:] == [[("小明", False), ("小華", True)]]
+    chat.go(20, [known(6, "小華", x=0.7)])
+    assert chat.server.told[2:] == [[("小華", False)]]
+    chat.go(20, [known(6, "小華", x=0.7), known(5, "小明", track=9)])
+    assert chat.server.told[3:] == [[("小明", True), ("小華", False)]]
+    chat.go(20, [stranger(1)])                                # nobody is asked for their name meanwhile
+    assert chat.server.told[4:] == [[]]
+    assert chat.server.said == [("hello", "小明")] and chat.voices.listened == 1   # both before the chat
+    chat.runner.slot = None
+    chat.go(20, [known(6, "小華", x=0.7, high=0.4)])          # back once the chat is over
+    assert chat.server.said[1:] == [("hello", "小華")]
+
+
+def test_a_face_that_turns_out_to_be_somebody_else_is_told_too(chat):
+    chat.go(10, [known(4, "小強", track=7)])                   # 29 Dec 2026: one blurred look, and the name stayed
+    chat.go(20, [known(6, "小華", track=7)])
+    assert chat.server.told[-1] == [("小華", False)] and [("小華", True)] in [
+        [one for one in people if one[0] == "小華"] for people in chat.server.told]
+
+
+def test_who_came_in_during_a_chat_gets_no_second_hello_after_it(chat):
+    chat.go(30, [known(5, "小明"), known(6, "小華", x=0.7)])
+    chat.runner.slot.live = None                              # her last words
+    chat.go(2)
+    chat.runner.slot = None
+    chat.go(30, [known(5, "小明"), known(6, "小華", x=0.7), known(8, "小美", x=0.1, high=0.4)])
+    assert chat.server.said == [("hello", "小明"), ("hello", "小美")]
+
+
+def test_the_patient_in_a_chat_is_told_as_the_patient(chat):
+    chat.greeter.set_patient(5)
+    chat.go(10, [])
+    chat.go(10, [known(5, "奶奶")])
+    assert chat.server.told[-1] == [("奶奶", True)] and chat.server.patients == ["奶奶"]
+
+
+def test_who_came_in_while_no_chat_was_open_yet_is_told_once_it_is(chat):
+    chat.server.refuse["here"] = "no_chat"
+    chat.go(10, [known(5, "小明"), known(6, "小華", x=0.7)])
+    assert chat.greeter.status()["problem"] == "a visit or a chat is on" and chat.server.told == []
+    chat.server.refuse.clear()
+    chat.go(3)
+    assert chat.server.told == [[("小明", False), ("小華", True)]]
+
+
+@pytest.mark.parametrize("why", ["medicine", "page", "link", "switch"])
+def test_no_picture_leaves_during_the_medicine_a_page_or_when_she_is_off(chat, why):
+    if why == "medicine":
+        chat.runner.slot.state = "WATCHING"
+    elif why == "page":
+        chat.robot.page_open = True
+    elif why == "link":
+        chat.wire.connected = False
+    else:
+        chat.greeter.switch(False)
+    chat.go(30, [known(6, "小華")])
+    assert chat.faces.looks == 0 and chat.server.told == []
+
+
 # ── strangers ────────────────────────────────────────────────────────────
 def test_a_stranger_who_says_yes_is_saved_as_a_guest_with_pictures_of_only_them(world):
     from PIL import Image
@@ -412,7 +507,7 @@ def test_without_a_face_near_her_no_picture_leaves_the_laptop(world):
     assert world.faces.looks == 0
 
 
-@pytest.mark.parametrize("off", ["switch", "visit", "link", "handoff"])
+@pytest.mark.parametrize("off", ["switch", "visit", "link", "handoff", "page"])
 def test_she_neither_looks_nor_speaks_when_off_or_busy(world, off):
     if off == "switch":
         world.greeter.switch(False)
@@ -420,6 +515,8 @@ def test_she_neither_looks_nor_speaks_when_off_or_busy(world, off):
         world.runner.slot = object()
     elif off == "handoff":
         world.runner.handoff_at = 1.0
+    elif off == "page":
+        world.robot.page_open = True   # somebody registers on her screen, and the page listens
     else:
         world.wire.connected = False
     world.go(30, [known(5, "小明")])

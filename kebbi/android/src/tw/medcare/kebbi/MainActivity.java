@@ -23,7 +23,7 @@ import org.json.JSONObject;
  * sends what to say and show. Off the screen everything stops: no picture, no sound, no link.
  */
 public final class MainActivity extends Activity implements Link.Events, Body.Touch {
-    static final String TAG = "MedCareKebbi", VERSION = "0.12.0";
+    static final String TAG = "MedCareKebbi", VERSION = "0.13.0";
     private static final long TOUCH_GAP_MS = 700, LONGEST_PAT_MS = 20_000,
             WORDS_MS = 6000;   // the subtitles stay this long after the last of them, and after her last sound
     private static final String[] NEEDED = {Manifest.permission.CAMERA, Manifest.permission.RECORD_AUDIO};
@@ -41,6 +41,7 @@ public final class MainActivity extends Activity implements Link.Events, Body.To
     private JSONArray emotions;
     private final Runnable wordsOver = this::wordsOver;
     private boolean started;    // since the app came to the front: whether somebody is logged in was looked up
+    private boolean hearing, micLent;   // the laptop wants her microphone's sound; a page of the dashboard has it instead
     private boolean medicine;   // a dose is being given: a touch shows on her face and moves nothing
     private long touchedAt, wordsAt;
     private String caption = "", words = "";   // the status line, and the newest subtitle ("": none shown)
@@ -56,7 +57,7 @@ public final class MainActivity extends Activity implements Link.Events, Body.To
             throw new IllegalStateException(broken);   // the APK was built wrong: build.ps1 puts all three in
         }
         dashboard = new Dashboard(this, free -> { if (eye == null || link == null) free.run(); else eye.lend(free); },
-                () -> link);
+                this::lendMicrophone, () -> link);
         dashboardButton = Dashboard.button(this, "今日用藥", () -> dashboard.open(setting("link.host"), setting("link.web")));
         FrameLayout screen = new FrameLayout(this);
         screen.addView(face);
@@ -104,6 +105,7 @@ public final class MainActivity extends Activity implements Link.Events, Body.To
     @Override protected void onPause() {
         super.onPause();
         dashboard.shut();
+        hearing = false;
         if (link == null) return;
         link.close();
         eye.release();
@@ -152,7 +154,8 @@ public final class MainActivity extends Activity implements Link.Events, Body.To
             if (link == null) return;
             face.linked(false);
             eye.shut();
-            ear.shut();
+            hearing = false;
+            listen();
             voice.clear();
             mover.rest();
         });
@@ -188,7 +191,9 @@ public final class MainActivity extends Activity implements Link.Events, Body.To
                 if (!medicine) dashboard.go(setting("link.host"), setting("link.web"), m.optString("go"), m.optInt("account"));
                 break;
             case "mic":
-                if (m.optBoolean("on") && link.isUp()) ear.open(); else ear.shut();
+                hearing = m.optBoolean("on") && link.isUp();
+                if (!hearing && micLent) dashboard.shut();   // a page that has it cannot be made to give it back
+                listen();
                 break;
             case "eyes":
                 JSONArray at = m.optJSONArray("at");   // null: nobody to look at
@@ -223,6 +228,18 @@ public final class MainActivity extends Activity implements Link.Events, Body.To
             default:
                 Log.w(TAG, "unknown message " + m.optString("type"));
         }
+    }
+
+    /** Not while her microphone is switched off: then nothing here listens. */
+    private boolean lendMicrophone(boolean lend) {
+        micLent = lend && hearing;
+        listen();
+        return micLent;
+    }
+
+    private void listen() {
+        if (link == null) return;
+        if (hearing && !micLent) ear.open(); else ear.shut();
     }
 
     /** What she says and what she heard, until WORDS_MS of quiet; then the status line is back. */

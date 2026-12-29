@@ -9,8 +9,8 @@ from medcare_reachy.bridge.tests.test_session import RECORDED
 
 
 def test_the_dose_states_and_their_focus():
-    assert DOSE_FOCUS == {"SEARCHING": "search", "MEAL_ANSWER": "search", "MED_PROMPT": "intake",
-                          "WATCHING": "intake"}
+    assert DOSE_FOCUS == {"SEARCHING": "search", "MEAL_ANSWER": "search", "DOSE_ANSWER": "search",
+                          "MED_PROMPT": "intake", "WATCHING": "intake"}
 
 
 def test_a_dose_task_searches_lean_takes_the_intake_at_the_cameras_rate_and_ends_unfocused():

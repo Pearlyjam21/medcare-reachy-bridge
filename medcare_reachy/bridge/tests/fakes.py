@@ -13,6 +13,7 @@ import numpy as np
 
 from medcare_reachy.bridge.app_client import DoseRefused, SessionLost
 from medcare_reachy.bridge.session import SlotSession
+from medcare_reachy.bridge.voice import ANSWERS
 
 BASE_WALL = datetime(2026, 10, 1, 0, 0, tzinfo=timezone.utc)
 
@@ -365,23 +366,23 @@ class FakeVoice:
         self.active, self.mode = active, mode
 
     def begins(self):
-        """Meal mode: the patient begins to answer the meal question; their words are not decoded yet."""
-        assert self.active and self.mode == "meal" and self.holds == 0, "not listening for the meal answer"
+        """After a question: the patient begins to answer; their words are not decoded yet."""
+        assert self.active and self.mode in ANSWERS and self.holds == 0, "not listening for an answer"
         self.begun = True
 
     def answers(self, answer, source="cloud"):
-        """Meal mode: the patient's first utterance is decoded; `answer` is what meal_answer made of it."""
-        assert self.active and self.mode == "meal" and self.holds == 0, "not listening for the meal answer"
+        """After a question: the patient's first utterance is decoded; `answer` is what the mode's reader made of it."""
+        assert self.active and self.mode in ANSWERS and self.holds == 0, "not listening for an answer"
         self.begun, self.meal = True, (answer, source)
 
-    def meal_heard(self):
-        return self.meal if self.mode == "meal" else None
+    def answer_heard(self):
+        return self.meal if self.mode in ANSWERS else None
 
     def answer_begun(self):
-        return self.mode == "meal" and self.begun
+        return self.mode in ANSWERS and self.begun
 
     def listening_since(self):
-        listening = self.active and self.mode == "meal" and self.holds == 0 and not self.suspended
+        listening = self.active and self.mode in ANSWERS and self.holds == 0 and not self.suspended
         return self.listen_from if listening else None
 
     def hold(self):
@@ -566,6 +567,7 @@ class FakeApp:
         self.monitor_companion = []   # monitor_start's `companion`, per call
         self.med_clips = {}           # (med_id, position) -> (wav bytes, key) the server's clip route answers
         self.requests = []            # the confirmation requests filed: {"confirmation_id", "intk_ids", "status"}
+        self.refuse_answers = None    # patient_answer() answers this and changes nothing
         self.polls_down = 0           # family_answer() answers None (a failed poll) this many more times
         self.poll_seconds = 0.0       # ... and takes this long (the clock moves on)
         self.speech = {}              # key -> the WAV bytes the speech clip route answers (speech_clip)
@@ -617,6 +619,16 @@ class FakeApp:
         found = [request for request in self.requests
                  if confirmation_id is None or request["confirmation_id"] == confirmation_id]
         return copy.deepcopy(found[-1]) if found else {"status": "none"}
+
+    async def patient_answer(self, task_id, confirmation_id, answer):
+        """The patient's spoken answer, resolved as the server does; `refuse_answers` is what it says instead."""
+        self.calls.append(("patient_answer", confirmation_id, answer))
+        self._maybe_fail("patient_answer")
+        if self.refuse_answers is not None:
+            return self.refuse_answers
+        request = next(request for request in self.requests if request["confirmation_id"] == confirmation_id)
+        self.answer(request["intk_ids"][0], "confirmed" if answer == "taken" else "denied")
+        return {"status": "resolved", "resolution": request["status"]}
 
     def answer(self, intk_id, status):
         """Family's answer on LINE to the dose's newest request, as the server resolves it: "denied" puts the dose

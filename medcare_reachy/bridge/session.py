@@ -99,7 +99,7 @@ from medcare_reachy.bridge.app_client import (
     AppUnreachable, BridgeError, BusyOtherClient, DoseRefused, NotAuthorised, RequestRejected, ServiceUnavailable,
     SessionLost)
 from medcare_reachy.bridge import subtitles
-from medcare_reachy.bridge.follow import chat_box
+from medcare_reachy.bridge.follow import chat_box, patient_box
 from medcare_reachy.bridge.idle import IdleMoves
 from medcare_reachy.bridge.watch_chat import WatchChat
 from medcare_reachy.bridge.lines import LINE_IDS
@@ -140,6 +140,7 @@ REST_AFTER_SECONDS = 180.0      # companion: no patient voice and nobody seen th
 # relay still needs the camera first (a verified sighting within the server's SEEN_RECENT_SECONDS, 15 s), so a named
 # call from out of view while paused starts nothing.
 VOICE_SEEN_SECONDS = 15.0
+DOSE_SEEN_SECONDS = 5.0   # the same for the answer that records a dose (_accept_segment)
 # The wake call (0.18.6, see the module docstring): a voice counts without a sighting until the camera first verifies
 # the patient, the server pauses the chat or answers not_seen, the switch goes off, or this long after the wake (the
 # server's live_session.WAKE_WAIVER_SECONDS, counted here from the task's arrival, so never later than the server's)
@@ -267,13 +268,14 @@ OPEN_ORDER = ("leased", "searching", "in_progress")
 WAKE, ANNOUNCE, SEARCHING = "WAKE", "ANNOUNCE", "SEARCHING"
 MED_PROMPT, WATCHING = "MED_PROMPT", "WATCHING"
 ALREADY_TAKEN, WIND_DOWN, WAITING_OTHER_CLIENT, SLEEP = "ALREADY_TAKEN", "WIND_DOWN", "WAITING_OTHER_CLIENT", "SLEEP"
-CHECKIN, AWAIT_FAMILY, MEAL_ANSWER = "CHECKIN", "AWAIT_FAMILY", "MEAL_ANSWER"
+CHECKIN, AWAIT_FAMILY, MEAL_ANSWER, DOSE_ANSWER = "CHECKIN", "AWAIT_FAMILY", "MEAL_ANSWER", "DOSE_ANSWER"
+QUESTIONS = {MEAL_ANSWER: "meal", DOSE_ANSWER: "dose"}   # listening for one answer: the listener's mode (voice.ANSWERS)
 # A dose task's camera does little on the robot but capture and stream (runner.MonitorStream.focus, robot app 0.18.3):
 # the laptop scores the patient's emotion on the streamed frames, and the intake (the dose's own session) streams at
 # the camera's own rate. Only in WATCHING (the mood window, _sync_mood) the robot still scores the face, as before,
 # because those samples are the only reading in the dose's emotion summary (_mood_evidence), which the server turns
 # into family's mood line. The kept lines' background refresh waits while the intake runs (LineCache.hold).
-DOSE_FOCUS = {SEARCHING: "search", MEAL_ANSWER: "search", MED_PROMPT: "intake", WATCHING: "intake"}
+DOSE_FOCUS = {SEARCHING: "search", MEAL_ANSWER: "search", DOSE_ANSWER: "search", MED_PROMPT: "intake", WATCHING: "intake"}
 
 
 def fresh_sighting(at, since, now):
@@ -494,6 +496,7 @@ class SlotSession:
         self.resumed = False                        # a task held before a bridge restart (_resumed, at the wake)
         self.awaiting: dict[int, str | None] = {}   # doses waiting for family's answer: their request's id, or None
         self.reintakes: dict[int, int] = {}         # how often family's "not taken" sent a dose back
+        self.dose_asked = 0                         # how often the patient was asked whether this dose went down
         self.retrying: set[int] | None = None       # after a "not taken": the only doses to prompt again
         # say family's line only once the dose detector is attached; from the start when family answered "not taken"
         # after the last visit was over
@@ -533,6 +536,7 @@ class SlotSession:
             ALREADY_TAKEN: self._already_taken, WIND_DOWN: self._wind_down, CHECKIN: self._checkin,
             WAITING_OTHER_CLIENT: self._waiting_other_client, AWAIT_FAMILY: self._await_family,
             MEAL_ANSWER: self._meal_answer,
+            DOSE_ANSWER: self._dose_answer,
         }
         if voice is not None:
             # The listener is the bridge's one (service.py), shared by every slot in turn: it asks this slot from now
@@ -866,27 +870,34 @@ class SlotSession:
         when their words were never decoded), or when Reachy may no longer listen (the microphone consent withdrawn);
         a stop ends it at the next tick, as everywhere. One INFO line, never the words (its ms count from the
         question's end). "not_eaten": _meal_not_eaten. "eaten" or none: the prompt at once."""
+        answer = self._question_answer()
+        if answer == "not_eaten":
+            await self._meal_not_eaten()
+        elif answer is not None:
+            self._meal_prompt()
+
+    def _question_answer(self) -> str | None:
+        """What the patient answered in a question's window (QUESTIONS; _meal_answer says how it ends): the reader's
+        word, "none" for no answer or an unclear one, None while the window goes on."""
         now = self.clock.monotonic()
         waited = now - self.since
         listening = self._may_listen()
-        heard = self.voice.meal_heard() if listening else None
+        heard = self.voice.answer_heard() if listening else None
         began = self.voice.listening_since() if listening else None
         listened = now - (self.since if began is None else began)
+        question = QUESTIONS[self.state]
         if heard is not None:
             answer, source = heard
         elif not listening or waited >= MEAL_ANSWER_LIMIT_SECONDS or (
                 listened >= MEAL_ANSWER_SECONDS + MEAL_ONSET_SECONDS and not self.voice.answer_begun()):
-            if self._may_listen() and self.voice.answer_begun():
-                log.warning("slot %s: the meal answer was not decoded within %.0f s; the prompt goes on", self.task_id,
-                            MEAL_ANSWER_LIMIT_SECONDS)
+            if listening and self.voice.answer_begun():
+                log.warning("slot %s: the %s answer was not decoded within %.0f s; the visit goes on", self.task_id,
+                            question, MEAL_ANSWER_LIMIT_SECONDS)
             answer, source = None, "no speech"
         else:
-            return
-        log.info("slot %s: meal answer: %s, %s, %d ms", self.task_id, answer or "none", source, _ms(waited))
-        if answer == "not_eaten":
-            await self._meal_not_eaten()
-        else:
-            self._meal_prompt()
+            return None
+        log.info("slot %s: %s answer: %s, %s, %d ms", self.task_id, question, answer or "none", source, _ms(waited))
+        return answer or "none"
 
     def _meal_prompt(self) -> None:
         self._end_chat_events()   # the patient faced Reachy and talked: no hand-to-mouth news of that time
@@ -1607,34 +1618,94 @@ class SlotSession:
                 return
         self.outcomes[dose["intk_id"]] = "needs_confirm"
         self.awaiting[dose["intk_id"]] = request_id   # after the slot's last dose: AWAIT_FAMILY
-        await self._intake_said(line_id)
+        asks = bool(self.task.get("patient_answers") and request_id and self._may_listen())
+        said = await self._intake_said("intake_mid" if asks and line_id == "intake_high" else line_id)
+        if asks and said:
+            self.dose_asked = 1
+            self._go(DOSE_ANSWER)
+        else:
+            self._next_dose()
+
+    async def _dose_answer(self):
+        """A patient with no family linked confirms their own dose aloud (29 Dec 2026, the user: no touch needed). The
+        request is filed and the line after the dose (task["lines"]) asked whether the medicine went down; the "dose"
+        listener hears the answer as after the meal question, only from the patient in view (_accept_segment). Yes: the
+        server records the dose and Reachy cheers. No: the same dose again, at most FAMILY_RETRY_LIMIT times. Unclear or
+        silent: asked once more, then the request stays open (AWAIT_FAMILY), as when family do not answer."""
+        await self._watch()   # the dose's session ends: its candidate has been asked about
+        answer = self._question_answer()
+        if answer is None:
+            return
+        if answer == "none":
+            if self.dose_asked == 1 and self._may_listen():
+                self.dose_asked = 2
+                self.voice.set_active(False, mode="dose")   # a new question: the words heard before do not answer it
+                await self._family_line("confirm_with_caregiver", "")
+                self._go(DOSE_ANSWER)
+            else:
+                self._dose_answered()
+            return
+        dose = self.doses[self.index]
+        intk_id = dose["intk_id"]
+        told = await self.app.patient_answer(self.task_id, self.awaiting[intk_id], answer)
+        resolution = (told or {}).get("resolution")
+        log.info("slot %s: the patient answered %s for dose %s: %s", self.task_id, answer, intk_id, resolution)
+        if resolution is None:   # family were linked meanwhile: theirs to answer
+            self._dose_answered()
+            return
+        self.awaiting.pop(intk_id)
+        if resolution == "denied":
+            self.reintakes[intk_id] = self.reintakes.get(intk_id, 0) + 1
+            if self.reintakes[intk_id] <= FAMILY_RETRY_LIMIT:
+                del self.outcomes[intk_id]
+                await self._family_line("family_not_taken", self._named(FAMILY_NOT_TAKEN))
+                self._end_chat_events()
+                self._go(MED_PROMPT)
+                return
+            self.outcomes[intk_id] = "left_pending"
+            await self._family_line("retry_limit", self._line(RETRY_LIMIT))
+        elif resolution == "confirmed":
+            self.outcomes[intk_id] = "patient_confirmed"
+            if not self.awaiting and not any(self._to_prompt(later) for later in self.doses[self.index + 1:]):
+                await self._family_confirmed()
+                return
+            await self._play("thanks")
+        else:   # overdose protection refused it: "please don't take it again for now"
+            self.outcomes[intk_id] = "family_expired"
+            await self._family_line("family_no_answer", self._line(FAMILY_NO_ANSWER))
+        self._dose_answered()
+
+    def _dose_answered(self) -> None:
+        self._end_chat_events()   # the patient faced Reachy and talked: no hand-to-mouth news of that time
         self._next_dose()
 
-    async def _intake_said(self, line_id: str) -> None:
+    async def _intake_said(self, line_id: str) -> bool:
         """What Reachy says once a dose went to family (CONTRACT2 of 19 Oct 2026): `line_id` (intake_line, or
         intake_low for a patient claim), intake_high after the cheer of family's "taken" (_cheer). The line's kept
         copy in the live voice, else Matcha with the same words in a Chinese slot, else (an English slot without the
         copy, no voice, a failed synthesis: logged) for intake_low the manifest's confirm_with_caregiver as before,
         and for intake_mid and intake_high 「謝謝您！」 unless the claim's thanks was said: never "I can't be sure you
-        took it" after a cheer. Never the slot's end; a stop during the cheer says nothing more."""
+        took it" after a cheer. Never the slot's end; a stop during the cheer says nothing more. True when the line's
+        own words were said."""
         log.info("slot %s: the dose went to family; Reachy says %s", self.task_id, line_id)
         if line_id == "intake_high":
             await self._cheer()
             if self.stop_reason is not None:
-                return
+                return False
         text = self._line(self._own_words(line_id) or INTAKE_LINES[line_id])
         if await self._play_line(line_id, text):
-            return
+            return True
         if self.language == "zh-TW":
             try:
                 if await self._say(text):
-                    return
+                    return True
             except Exception:
                 log.warning("slot %s: Matcha could not say the %s line", self.task_id, line_id, exc_info=True)
         if line_id == "intake_low":
             await self._play("confirm_with_caregiver")
         elif not self.thanked:
             await self._play("thanks")
+        return False
 
     # ── overdose protection ──────────────────────────────────────────────
     async def _refused(self, dose: dict, exc: DoseRefused) -> None:
@@ -2078,9 +2149,9 @@ class SlotSession:
             if self._seen_near(now):
                 self.heard_at = now
 
-    def _seen_near(self, mark: float) -> bool:
+    def _seen_near(self, mark: float, within: float = VOICE_SEEN_SECONDS) -> bool:
         """Whether a voice heard at `mark` (this session's clock, time.monotonic like the listener's and the camera
-        stream's) is the patient's: they were seen verified at most VOICE_SEEN_SECONDS before it, or since. A sighting
+        stream's) is the patient's: they were seen verified at most `within` seconds before it, or since. A sighting
         after the voice counts too, since sightings only move forward: words that waited behind a slow decode while
         the patient stayed in view are still theirs.
 
@@ -2103,7 +2174,7 @@ class SlotSession:
         if (at is not None and latest and same_session(monitor, latest)
                 and latest.get("identity_status") == "verified" and (seen is None or at > seen)):
             seen = at
-        return seen is not None and seen >= mark - VOICE_SEEN_SECONDS
+        return seen is not None and seen >= mark - within
 
     def _camera_usable(self, monitor: dict | None) -> bool:
         """A camera session (`monitor`, read once by the caller) whose stream camera is "ok"."""
@@ -2114,7 +2185,10 @@ class SlotSession:
         segment and before any 「嗯」, speech-to-text or emotion: the patient's words only when they were seen verified
         near the segment's end (_seen_near), in every mode ("chat", "meal" and "done"). With no working camera every
         segment is kept, as before 0.18.4: today's chat after CAMERA_FAILED hears the patient, and a 「我吃完了」 while
-        the dose's camera is down still goes to the caregiver as the patient's claim."""
+        the dose's camera is down still goes to the caregiver as the patient's claim. The answer to "did it go down?"
+        records a dose with nobody else to confirm it: only from a patient a working camera knew a moment ago."""
+        if mode == "dose":
+            return self._camera_usable(self.monitor) and self._seen_near(ended, DOSE_SEEN_SECONDS)
         return self._seen_near(ended)
 
     def _listener_idle(self) -> bool:
@@ -3012,8 +3086,7 @@ class SlotSession:
             self.follow.pause("a hand-to-mouth check")
             return
         self.follow.resume()   # fresh boxes settle again after the check
-        box = latest.get("target_box") if latest.get("identity_status") == "verified" else None
-        await self.run_blocking(self.follow.update, box, now)
+        await self.run_blocking(self.follow.update, patient_box(latest), now)
 
     # ── the chat's face following (0.18.5, follow.ChatFollower) ──────────
     def _start_chat_follow(self) -> None:
@@ -3080,14 +3153,18 @@ class SlotSession:
             await asyncio.sleep(CHAT_FOLLOW_POLL_SECONDS)
 
     def chat_face(self) -> list | None:
-        """The face the chat looks at now (follow.chat_box), or None: outside CHECKIN, nobody, or an answer of another
-        session or older than CHAT_FOLLOW_STALE_SECONDS. For the head here and, from Kebbi's host, for the eyes on its
-        screen (any thread: it only reads)."""
+        """The face the chat's head turns to, or None: outside CHECKIN too."""
+        return self.eyes_face() if self.state == CHECKIN else None
+
+    def eyes_face(self) -> list | None:
+        """The face the eyes on Kebbi's screen look at now, read by its host (any thread: it only reads). In a chat
+        follow.chat_box; while medicine is given the patient alone, whoever else is in view (the user, 29 Dec 2026). None:
+        nobody, or an answer of another session or older than CHAT_FOLLOW_STALE_SECONDS."""
         monitor, latest, at = self.monitor, self.stream.latest, self.stream.latest_at
-        if (self.done or self.state != CHECKIN or not monitor or not latest or not same_session(monitor, latest)
+        if (self.done or not monitor or not latest or not same_session(monitor, latest)
                 or at is None or self.clock.monotonic() - at > CHAT_FOLLOW_STALE_SECONDS):
             return None
-        return chat_box(latest)
+        return chat_box(latest) if self.state == CHECKIN else patient_box(latest)
 
     async def _chat_follow_step(self) -> None:
         """One look at the camera stream's latest answer for the chat's following: chat_face()'s box (without one the
@@ -3161,8 +3238,8 @@ class SlotSession:
             return
         if not self.done and self.state == CHECKIN:
             self.voice.set_active(self.chat_id is not None and self._may_chat(), mode="chat")
-        elif not self.done and self.state == MEAL_ANSWER:
-            self.voice.set_active(self._may_listen(), mode="meal")   # the answer to the meal question (CONTRACT3)
+        elif not self.done and self.state in QUESTIONS:
+            self.voice.set_active(self._may_listen(), mode=QUESTIONS[self.state])
         else:
             self.voice.set_active(not self.done and self.state == WATCHING and self._may_listen()
                                   and self.clock.monotonic() >= self.listen_at, mode="done")
@@ -3310,7 +3387,7 @@ class SlotSession:
             if not event_id or event_id in self.sent_extra:
                 continue
             seq = event.get("frame_seq")
-            if self.state in (CHECKIN, AWAIT_FAMILY, MEAL_ANSWER) or (
+            if self.state in (CHECKIN, AWAIT_FAMILY, *QUESTIONS) or (
                     chat_end and seq is not None and int(seq) <= chat_end[1]):
                 # The companion's camera only tells who is there: a hand at the mouth while chatting (a drink, a
                 # snack) is no news for family, and at COMPANION_CAPTURE_FPS the detector isn't calibrated. While

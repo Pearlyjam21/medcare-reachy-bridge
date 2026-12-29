@@ -22,13 +22,16 @@ import android.widget.LinearLayout;
 import android.widget.TextView;
 import java.io.IOException;
 import java.util.Arrays;
+import java.util.List;
 import java.util.function.Consumer;
+import java.util.function.Predicate;
 import java.util.function.Supplier;
 
 /**
  * The MedCare dashboard over 小慈's face. It lives inside the app's own screen, so she keeps seeing, hearing and speaking
  * behind it. Only MedCare's own pages open here: the laptop's, or those of the https address in link.web. A page that asks for the camera (face login, scanning) borrows
- * it from her; the microphone stays hers. Settings can connect Kebbi to the account that is logged in (Account).
+ * it from her, and one that can be answered aloud (making an account) her microphone: she hears nothing until that page is
+ * gone. Settings can connect Kebbi to the account that is logged in (Account).
  *
  * A page also opens without a finger: asked for by voice (go), or as the app starts, unseen, to find out whether somebody is
  * still logged in (start). Such a page closes by itself once nobody has touched it for a minute.
@@ -41,6 +44,7 @@ final class Dashboard extends LinearLayout {
     private final TextView caption;
     private final LinearLayout page;
     private final Consumer<Runnable> borrowCamera;
+    private final Predicate<Boolean> lendMicrophone;
     private final Supplier<Link> link;
     private WebView web;
     private Door door;
@@ -52,11 +56,13 @@ final class Dashboard extends LinearLayout {
 
     /**
      * @param borrowCamera frees the camera, then runs what it is given
+     * @param lendMicrophone true: frees the microphone, and says whether the page may have it; false: she has it again
      * @param link the link to the laptop now, or null
      */
-    Dashboard(Context context, Consumer<Runnable> borrowCamera, Supplier<Link> link) {
+    Dashboard(Context context, Consumer<Runnable> borrowCamera, Predicate<Boolean> lendMicrophone, Supplier<Link> link) {
         super(context);
         this.borrowCamera = borrowCamera;
+        this.lendMicrophone = lendMicrophone;
         this.link = link;
         setOrientation(VERTICAL);
         setBackgroundColor(Color.WHITE);
@@ -197,10 +203,12 @@ final class Dashboard extends LinearLayout {
             settings.setMediaPlaybackRequiresUserGesture(false);   // the camera's picture starts by itself
             web.setWebChromeClient(new WebChromeClient() {   // also shows the pages' own questions (OK / Cancel)
                 @Override public void onPermissionRequest(PermissionRequest request) {
-                    boolean camera = host.equals(request.getOrigin().getHost())
-                            && Arrays.asList(request.getResources()).contains(PermissionRequest.RESOURCE_VIDEO_CAPTURE);
-                    if (!camera) request.deny();
-                    else borrowCamera.accept(() -> request.grant(new String[] {PermissionRequest.RESOURCE_VIDEO_CAPTURE}));
+                    List<String> asked = Arrays.asList(request.getResources());
+                    String[] camera = {PermissionRequest.RESOURCE_VIDEO_CAPTURE}, microphone = {PermissionRequest.RESOURCE_AUDIO_CAPTURE};
+                    if (!host.equals(request.getOrigin().getHost())) request.deny();
+                    else if (asked.contains(camera[0])) borrowCamera.accept(() -> request.grant(camera));
+                    else if (asked.contains(microphone[0]) && lendMicrophone.test(true)) request.grant(microphone);
+                    else request.deny();
                 }
             });
             web.addJavascriptInterface(new Account(), "Kebbi");   // for MedCare's pages only (`ours`); they have no frames
@@ -210,6 +218,7 @@ final class Dashboard extends LinearLayout {
                 }
                 @Override public void onPageStarted(WebView view, String url, Bitmap icon) {
                     ours = url.startsWith(home);
+                    lendMicrophone.test(false);   // the page before had it; this one asks for itself
                 }
             });
             page.addView(web, new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT));
@@ -228,6 +237,7 @@ final class Dashboard extends LinearLayout {
         page.removeView(web);
         web.destroy();
         web = null;
+        lendMicrophone.test(false);
         if (door != null) door.close();
         door = null;
     }

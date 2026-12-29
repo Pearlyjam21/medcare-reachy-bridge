@@ -60,6 +60,9 @@ face reacts until the last dose is seen.
 http://127.0.0.1:8043. An account has one robot: connecting Kebbi disconnects 小慈 from it. To give it back to 小慈,
 pair 小慈 again on that account's robot card.
 
+**A page that listens** (making an account, connecting her; app 0.13.0) borrows her microphone until it is gone: meanwhile she does not hear
+her name, and she greets nobody while any page is open. With the robot microphone switched off, no page gets it either.
+
 **Kebbi hears nothing:** the robot microphone switch (機器人麥克風) on the robot card applies to Kebbi too. After a network drop
 she connects again by herself: both sides give up after 6 seconds without a word (app 0.12.0; the app and `host/` must both
 have it, an older `host/` answers no ping and a new app would connect again and again).
@@ -102,7 +105,8 @@ Back to the laptop's server: copy `settings.json.bak-laptop-20261215` over `sett
 Her program runs there and not on this laptop, which is often off. Never start both: they share one robot key.
 
 - `~/medcare-kebbi3` (Kebbi 3) and `~/medcare-kebbi2` (Kebbi Air), each its own compose project: `server/compose.yml`,
-  `server/compose-kebbi2.yml`. Beside the compose file: `Dockerfile`, `requirements.lock`, `host/`, `device/`,
+  `server/compose-kebbi2.yml`. `~/medcare-kebbi-003` (`server/compose-kebbi-003.yml`, 29 Dec 2026) is the team's second Kebbi 3:
+  its own link key, account and Tailscale node, the image of the first; greeting and motors on. Beside the compose file: `Dockerfile`, `requirements.lock`, `host/`, `device/`,
   `design/emotions.json`, `robot/medcare_reachy` (the robot app) and `home/` (keys, voice models; never in git).
 - Tailscale runs in a container of its own network, and her program shares that network: Kebbi keeps her own address
   (`link.allowed`), and nothing else on that computer can be reached. Sign in once per robot (the comment in compose.yml).
@@ -123,10 +127,10 @@ Her program runs there and not on this laptop, which is often off. Never start b
 - A touch is answered by the app at once: head, cheeks, chest, hands. The hand somebody holds never moves. While a dose
   is given only her face answers. A touch anywhere (head, cheeks, chest, hands) while she rests also wakes her to talk
   (`POST /api/device/wake?touch=true`), under the same switches as her name.
-- In a chat her eyes on the screen look at the face the chat looks at, also while every motor is still (app 0.7.0): the
-  visitor she greets or asks for a name, else the patient. The robot app says who (`SlotSession.chat_face`, 0.18.46),
+- Her eyes on the screen look at a face, also while every motor is still (app 0.7.0): in a
+  chat the visitor she greets or asks for a name, else the patient. While medicine is given: the patient, nobody else. The robot app says who (`SlotSession.eyes_face`, 0.18.53),
   `KebbiRobot.look_at` turns the camera's picture into the screen's direction, `FaceView` moves the eyes there gently,
-  and back to the middle when nobody is there. Never during a medicine visit. An older app or robot app: they stay in the middle.
+  and back to the middle when nobody is there. Her head follows nobody until `camera.hfov_deg` is measured. An older app or robot app: they stay in the middle.
 - Try one with a person next to Kebbi: `curl -X POST http://127.0.0.1:8043/api/emotion/yay`. The real way of each motor
   is then in `adb logcat -s MedCareKebbi` ("trace"). `.../api/still/true` holds every motor.
 
@@ -139,8 +143,12 @@ MedCare server's (`docs/notes/greeter.md` there). It moves no motor.
 
 - On or off, and who of the face service is this account's patient: http://127.0.0.1:8043/greeter. It starts switched off.
 - She greets somebody she knows from about 2 m and asks a stranger's name from about 1.5 m. Everybody she knows there gets a
-  hello before an answer starts a chat; who comes during a chat gets it afterwards. After a visit or a chat only the one who
-  had it (the account's patient, else whoever is nearest) gets no hello.
+  hello before an answer starts a chat. After a visit or a chat only the one who had it (the account's patient, else whoever
+  is nearest) gets no hello.
+- Whoever goes out of her view for 5 seconds and comes in again is called by name again, every time. During a chat she goes
+  on looking (about 1.4 pictures a second to the face service): the MedCare server hears whom she knows there, says the hello
+  between two turns, and no longer uses the name of somebody who left. A head turned away for longer than that is greeted again
+  too. No pictures during a medicine visit, a call or a page on her screen.
 - No hello? The log says why: `[GREETER] person 2: no hello, too far away (0.07, from 0.085)`.
 - She logs nobody in: Kebbi stays on the one account she is connected to, whoever stands there. That account's patient gets
   their own chat (memory, medicine) after a hello only when nobody else is in the picture; in a group it is a visitor's chat.
@@ -150,9 +158,9 @@ MedCare server's (`docs/notes/greeter.md` there). It moves no motor.
   put it anywhere else.
 - Asked who is there in any chat, she names the people the face service knows in that one picture, and the patient when the
   server's own check matched them.
-- It needs a MedCare server with the greeting routes, robot app 0.18.48 (an older one cannot say who is there), the switch for calling her name on, and the microphone and chat consents.
+- It needs a MedCare server with the greeting routes, `/here` among them (install the server first), robot app 0.18.48 (an older one cannot say who is there), the switch for calling her name on, and the microphone and chat consents.
 - The face service keeps a small picture of every face it is shown in its own log, a stranger's too. It is shown one only
-  while somebody stands within about 2.5 m of her, and one picture whenever somebody asks her who is there.
+  while somebody stands within about 2.5 m of her, also during a chat, and one picture whenever somebody asks her who is there.
 
 ## Change
 

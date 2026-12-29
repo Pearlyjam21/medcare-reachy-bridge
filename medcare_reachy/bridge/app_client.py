@@ -183,6 +183,13 @@ class AppClient:
         return await self._request("POST", f"/api/device/tasks/{task_id}/confirmation",
                                    json={"intk_id": intk_id, "source": source, "evidence": evidence})
 
+    async def patient_answer(self, task_id: str, confirmation_id: str, answer: str) -> dict | None:
+        """The patient's own spoken answer to a request ("taken" or "not_taken"; the task's `patient_answers`). The
+        server's {"status", "resolution"}: "confirmed", "denied", "expired" (overdose protection refused the dose), or
+        None when it changed nothing."""
+        return await self._request("POST", f"/api/device/tasks/{task_id}/confirmation/answer",
+                                   json={"confirmation_id": confirmation_id, "answer": answer})
+
     async def extra_event(self, task_id: str, event_id: str, decision: str, confidence: float) -> dict | None:
         return await self._request("POST", f"/api/device/tasks/{task_id}/extra-event",
                                    json={"event_id": event_id, "decision": decision, "confidence": confidence})

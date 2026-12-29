@@ -119,7 +119,7 @@ def test_meal_cuts_noisy_speech_at_three_seconds_and_decides_the_answer(tmp_path
     assert 3.0 <= duration < 3.0 + VAD_WINDOW / SAMPLE_RATE
     assert fed == pytest.approx(quiet * VAD_WINDOW / SAMPLE_RATE + duration)
     assert gates[0][1] - gates[0][0] == pytest.approx(duration)
-    assert gates[0][2] == "meal" and voice.meal_heard() == (answer, "cloud")
+    assert gates[0][2] == "meal" and voice.answer_heard() == (answer, "cloud")
 
 
 @pytest.mark.parametrize("mode", ["done", "chat"])
@@ -133,7 +133,7 @@ def test_other_modes_keep_eight_second_segments(tmp_path, mode, batch):
 def test_a_capped_meal_segment_still_needs_the_patient_face(tmp_path):
     voice, decoded, gates, vad = noisy_segment(tmp_path, "meal", "\u6709", accept=False)
     assert gates and all(3.0 <= end - start < 3.0 + VAD_WINDOW / SAMPLE_RATE for start, end, _ in gates)
-    assert decoded == [] and voice.meal_heard() is None
+    assert decoded == [] and voice.answer_heard() is None
 
 
 @pytest.mark.parametrize("text,state", [("\u6709", "MED_PROMPT"), ("\u9084\u6c92\u5403", "WIND_DOWN")])
