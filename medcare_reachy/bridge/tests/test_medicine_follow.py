@@ -3,6 +3,7 @@
 import asyncio
 import logging
 import math
+import types
 
 import numpy as np
 import pytest
@@ -230,6 +231,15 @@ def test_watch_releases_before_cheer_sleep_or_stop(ending):
         h.slot._finish('stopped')
         assert h.robot.calls.count('release_gaze') == 1
     assert not h.slot.follow.active
+
+
+def test_a_dose_watch_never_looks_at_a_visitor():
+    h = waiting()
+    seen = []
+    h.slot.follow = types.SimpleNamespace(resume=lambda: None, update=lambda b, now: seen.append(b))
+    for latest in ({'identity_status': 'verified', 'target_box': box()}, {'identity_status': 'unknown'}):
+        asyncio.run(h.slot._follow_face({**latest, 'look_box': [0.1, 0.25, 0.2, 0.3]}, 1.0))
+    assert seen == [box(), None]
 
 
 def test_watch_only_uses_verified_boxes_and_resettles_after_candidate():

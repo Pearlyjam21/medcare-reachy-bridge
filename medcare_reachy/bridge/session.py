@@ -18,7 +18,7 @@ In a check-in conversation Reachy says 「嗯」 the moment the patient pauses (
 while it prepares and speaks its reply (`gestures`); either can be turned off in the settings.
 From 0.18.2 it also makes a small idle movement now and then while it is awake and nobody talks to it (`idle`,
 bridge/idle.py: a companion chat at rest, or the wait for family's answer), unless the idle moves switch or the
-gestures switch is off. From 0.18.5 its head follows the verified patient's face in a chat (`chat_follow`,
+gestures switch is off. From 0.18.5 its head follows the patient's face in a chat, or a visitor's (`chat_follow`,
 follow.ChatFollower; CHECKIN only, both chats, from a task of its own that reads the camera stream; never while a dose
 is prompted or watched, the meal answer, the search or the wait for family), unless follow_face_chat is off.
 Chat gaze is independent of the gestures switch; with gestures off it takes over the measured pose without centring.
@@ -47,8 +47,10 @@ From 0.17.0 (the quick fixes of 19 Oct 2026) a slot whose doses went to family (
 answer after its last dose (AWAIT_FAMILY): awake, the camera on in an observe session, the head held, the server asked
 every FAMILY_POLL_SECONDS for at most FAMILY_WAIT_SECONDS. "Not taken": Reachy says so and runs the intake again for
 those doses (at most FAMILY_RETRY_LIMIT times each); "taken": it cheers; no answer: it asks the patient not to take
-the medicine again. Then the check-in when it is allowed, else it rests. A task resumed after a bridge restart (it
-arrives searching or in progress, or leased with a dose its own request sent to family) skips the opening, and its
+the medicine again. Then the check-in when it is allowed, else it rests. From 0.18.51 it does not wait when a live chat
+follows and the server says family's answer in it (the task's family_answer, _answer_comes_in_chat).
+A task resumed after a bridge restart (it arrives searching or in progress, or leased with a dose its own
+request sent to family) skips the opening, and its
 doses sent to family before the restart wait for their answer the same way instead of being called already taken.
 
 The quick fixes 2 of the same day (CONTRACT2): when the patient is found and a dose still to prompt is taken after a
@@ -70,7 +72,9 @@ end conditions, as far as the robot sees them, never later), a voice counts as t
 (_seen_near: the rest rule and the listener's gate of 0.18.4). With nobody ever verified, WAKE_QUIET_SECONDS without
 a voice or a sound of Reachy's own after the line is a false wake: REST_LINE, and the chat ends (patient_left). A wake
 task that comes back already searching or in progress (the bridge restarted, or failed closed, mid-call) is dropped,
-never answered late: aborted (wake_stale), and nothing moves.
+never answered late: aborted (wake_stale), and nothing moves. A visitor's chat (0.18.47, the task's `guest`: the server's
+greeter spoke to somebody who is not the patient) is a wake chat whose waiver never ends, and WAKE_QUIET_SECONDS of
+quiet end it also when the patient comes into view.
 
 The quick fixes 3 (CONTRACT3): after the meal question Reachy listens for the answer (MEAL_ANSWER, instead of the
 pause, whenever it may listen): up to MEAL_ANSWER_SECONDS for the patient to begin, then that one utterance, turned
@@ -94,6 +98,8 @@ from pathlib import Path
 from medcare_reachy.bridge.app_client import (
     AppUnreachable, BridgeError, BusyOtherClient, DoseRefused, NotAuthorised, RequestRejected, ServiceUnavailable,
     SessionLost)
+from medcare_reachy.bridge import subtitles
+from medcare_reachy.bridge.follow import chat_box
 from medcare_reachy.bridge.idle import IdleMoves
 from medcare_reachy.bridge.watch_chat import WatchChat
 from medcare_reachy.bridge.lines import LINE_IDS
@@ -222,8 +228,8 @@ FAMILY_NOT_TAKEN = {"zh-TW": "家人说您这次的药还没有吃完哦，我�
 FAMILY_TAKEN = {"zh-TW": "家人确认您已经吃药了，拍拍手！您越来越健康了！",
                 "en": "Your family confirmed you've taken your medicine. Well done! "
                       "You're getting healthier every day!"}
-FAMILY_NO_ANSWER = {"zh-TW": "家人还没有回复，请先不要再吃一次哦。",
-                    "en": "Your family hasn't answered yet. Please don't take it again for now."}
+FAMILY_NO_ANSWER = {"zh-TW": "我在等待家人确认，请先不要再吃一次哦。",
+                    "en": "I'm waiting for your family to confirm. Please don't take it again for now."}
 RETRY_LIMIT = {"zh-TW": "我请家人来帮忙您吃药哦。", "en": "I'll ask your family to help you with your medicine."}
 REFUSE_ENCOURAGE = {
     "zh-TW": "沒關係，我們慢慢來。這個藥對您的身體很重要，我陪您一起吃，好嗎？",
@@ -504,6 +510,7 @@ class SlotSession:
         self.meal_not_yet_said = False              # Reachy said why it rests (_meal_not_eaten): no wind-down line
         # The wake call (0.18.6): the server's flag alone makes a task one (reason checkin, no doses)
         self.wake_call = task.get("wake") is True and task.get("reason") == "checkin"
+        self.guest = self.wake_call and task.get("guest") is True   # with a visitor: who is seen decides nothing
         self.fast_checkin = (self._is_checkin_task() and not self.doses and not self.wake_call
                              and not task.get("medicine_wake") and self.status == "leased")
         self.checkin_leased_at = self.since
@@ -516,7 +523,8 @@ class SlotSession:
         self.checkin_grace_until = 0.0
         self.wake_since = self.clock.monotonic() if self.wake_call else None   # the task's arrival: "the wake"
         # a voice counts without a sighting until then (_wake_waived; _end_wake_waiver moves it earlier); None: none
-        self.wake_waiver_until = self.wake_since + WAKE_WAIVER_SECONDS if self.wake_call else None
+        self.wake_waiver_until = (math.inf if self.guest else self.wake_since + WAKE_WAIVER_SECONDS if self.wake_call
+                                  else None)
         self.wake_waiver_ended: str | None = None   # why the waiver ended (logged once)
         self.wake_quiet_logged = False              # the false-wake rest was logged
         self.handlers = {
@@ -728,9 +736,9 @@ class SlotSession:
 
     def _end_wake_waiver(self, why: str) -> None:
         """The wake chat's waiver ends now (never later than WAKE_WAIVER_SECONDS after the wake): a voice is the
-        patient's again only near a sighting (_seen_near). One INFO line."""
+        patient's again only near a sighting (_seen_near). One INFO line. A visitor's chat keeps it."""
         until = self.wake_waiver_until
-        if until is None or self.wake_waiver_ended is not None:
+        if until is None or self.guest or self.wake_waiver_ended is not None:
             return
         self.wake_waiver_until = min(until, self.clock.monotonic())
         self.wake_waiver_ended = why
@@ -1259,8 +1267,7 @@ class SlotSession:
                 audio = None
             if line_id in STRANGER_LINES and not self._stranger_in_view(self.clock.monotonic()):
                 return   # the patient may have appeared while the line was being fetched/synthesized
-            if self.voice is not None:
-                self.voice.note_spoken(text)
+            self._about_to_say(text)
 
             def play():
                 if stopped.is_set():
@@ -1294,8 +1301,7 @@ class SlotSession:
         async def play(path, seconds):
             if stopped.is_set():
                 return False
-            if self.voice is not None:
-                self.voice.note_spoken(text)
+            self._about_to_say(text)
             try:
                 return await asyncio.wait_for(self._speak(self.robot.play_clip, path, True, stopped.is_set),
                                               seconds + 1.0)
@@ -1429,6 +1435,7 @@ class SlotSession:
         if (await self._dose_result(dose, latest) or latest.get("candidate")
                 or latest.get("identity_status") != "verified" or self.stop_reason is not None):
             return
+        subtitles.show(self.robot, (dose.get("prompt") or {}).get(self.language, ""))   # the clip that names it
         await self._speak(self.clips.play_med_prompt, dose.get("med_id"), position)
         if self._may_listen():
             await self._play("say_when_done")
@@ -2161,8 +2168,9 @@ class SlotSession:
         """A wake call's chat with nobody ever verified in it (seen_at None) that has had neither a voice nor a sound
         of Reachy's own for WAKE_QUIET_SECONDS since its line (the live chat's quiet_since; today's chat: its last
         line and the last voice, while the listener neither hears nor holds anything and Reachy neither thinks nor
-        speaks): a false wake, or a caller who has gone. One INFO line."""
-        if not self.wake_call or self.seen_at is not None or self.state != CHECKIN:
+        speaks): a false wake, or a caller who has gone. One INFO line. In a visitor's chat a sighting changes nothing:
+        it is the patient's."""
+        if not self.wake_call or (self.seen_at is not None and not self.guest) or self.state != CHECKIN:
             return False
         if chat is not None:
             quiet = getattr(chat, "quiet_since", None)
@@ -2325,6 +2333,10 @@ class SlotSession:
         Any dose denied: `_family_denied`. Every awaited dose confirmed: `_family_confirmed`. An answer that expired
         (overdose protection refused the "taken"; family were told), or no answer for FAMILY_WAIT_SECONDS:
         FAMILY_NO_ANSWER, the request stays open on LINE. Then the check-in when it is allowed, else WIND_DOWN."""
+        if self._answer_comes_in_chat():   # 28 Dec 2026, the user: no silent minutes after the pill
+            await self._family_line("family_no_answer", self._line(FAMILY_NO_ANSWER))
+            self._after_family()
+            return
         now = self.clock.monotonic()
         await self._watch()   # the dose session ends; a camera that will not open never ends the wait
         if not self.entered:
@@ -2340,6 +2352,11 @@ class SlotSession:
         if waited:
             log.info("slot %s: no answer from family within %.0f s", self.task_id, FAMILY_WAIT_SECONDS)
             await self._family_no_answer()
+
+    def _answer_comes_in_chat(self) -> bool:
+        """The server says "taken" in the live chat, and "not taken" ends that chat as any due medicine does.
+        shortcut: a live chat that falls back to today's chat gets no "taken"; tell it there if that ever happens much."""
+        return bool(self.task.get("family_answer")) and self._may_chat() and self._may_go_live()
 
     async def _poll_family(self) -> dict[int, str]:
         """One poll of every awaited request: {intk_id: status} of the answers that came. A dose whose request id
@@ -2783,6 +2800,11 @@ class SlotSession:
     async def _play(self, clip_id: str) -> bool:
         return await self._speak(self.clips.play, clip_id)
 
+    def _about_to_say(self, text: str) -> None:
+        if self.voice is not None:
+            self.voice.note_spoken(text)   # hearing it back through the microphone isn't the patient answering
+        subtitles.show(self.robot, text)
+
     async def _speak(self, play, *args):
         """Play a clip with the listener muted, so the robot never hears its own prompts."""
         if self.voice is not None:
@@ -2812,8 +2834,8 @@ class SlotSession:
             path = self.lines.kept(line_id)
             if path is None:
                 return False
-            if self.voice is not None and text:
-                self.voice.note_spoken(text)   # hearing it back through the microphone isn't the patient answering
+            if text:
+                self._about_to_say(text)
             return bool(await self._speak(self.robot.play_clip, path))
         except Exception as error:
             log.warning("slot %s: the kept %s line could not be played (%s); Reachy says it itself", self.task_id,
@@ -2863,8 +2885,7 @@ class SlotSession:
         data = await self._fetch_speech(clip)
         if self.speaker is None and data is None:
             return False
-        if self.voice is not None:
-            self.voice.note_spoken(text)   # hearing it back through the microphone isn't the patient answering
+        self._about_to_say(text)
         chatting = self.state == CHECKIN and self.chat_id is not None
         on_audio = (lambda: self._gesture("speak")) if chatting and lively else None
         if chatting and not lively:
@@ -3050,11 +3071,20 @@ class SlotSession:
                 return
             await asyncio.sleep(CHAT_FOLLOW_POLL_SECONDS)
 
+    def chat_face(self) -> list | None:
+        """The face the chat looks at now (follow.chat_box), or None: outside CHECKIN, nobody, or an answer of another
+        session or older than CHAT_FOLLOW_STALE_SECONDS. For the head here and, from Kebbi's host, for the eyes on its
+        screen (any thread: it only reads)."""
+        monitor, latest, at = self.monitor, self.stream.latest, self.stream.latest_at
+        if (self.done or self.state != CHECKIN or not monitor or not latest or not same_session(monitor, latest)
+                or at is None or self.clock.monotonic() - at > CHAT_FOLLOW_STALE_SECONDS):
+            return None
+        return chat_box(latest)
+
     async def _chat_follow_step(self) -> None:
-        """One look at the camera stream's latest answer for the chat's following: the verified patient's box only
-        (no box while they are not verified, or once the answer is older than CHAT_FOLLOW_STALE_SECONDS: the follower
-        holds, then eases to the front), in CHECKIN only, while a chat runs. A decided live chat ending stops it; it
-        holds the gaze (pause) while `_follow_hold_reason` says."""
+        """One look at the camera stream's latest answer for the chat's following: chat_face()'s box (without one the
+        follower holds, then eases to the front), in CHECKIN only, while a chat runs. A decided live chat ending stops
+        it; it holds the gaze (pause) while `_follow_hold_reason` says."""
         follower = self.chat_follow
         if follower is None or not follower.active:
             return
@@ -3067,7 +3097,7 @@ class SlotSession:
             return
         if chat is None and self.chat_id is None:
             return   # between the chats (a live chat's end, before today's chat goes on): nothing to follow
-        latest, at = self.stream.latest, self.stream.latest_at
+        latest = self.stream.latest
         if not self.monitor or not latest or not same_session(self.monitor, latest):
             latest = {}
         why = self._follow_hold_reason(chat, latest)
@@ -3075,9 +3105,7 @@ class SlotSession:
             follower.pause(why)
             return
         follower.resume()
-        fresh = at is not None and self.clock.monotonic() - at <= CHAT_FOLLOW_STALE_SECONDS
-        box = latest.get("target_box") if fresh and latest.get("identity_status") == "verified" else None
-        await self.run_blocking(follower.update, box)   # timed on the follower's own clock (its settle, its hold)
+        await self.run_blocking(follower.update, self.chat_face())   # timed on the follower's own clock
 
     def _follow_hold_reason(self, chat, latest: dict) -> str | None:
         """Why the chat's gaze holds where it is now, or None: a hand-to-mouth check (latest.candidate: the intake in

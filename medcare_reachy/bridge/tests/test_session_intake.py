@@ -137,7 +137,7 @@ UNCERTAIN = {"event_id": "ev1", "decision": "uncertain", "confidence": 0.31, "fr
 RECORDED = {"event_id": "ev1", "status": "taken"}
 FAMILY_TAKEN = "家人确认您已经吃药了，拍拍手！您越来越健康了！"
 FAMILY_NOT_TAKEN = "家人说您这次的药还没有吃完哦，我们现在把它吃完吧。"
-FAMILY_NO_ANSWER = "家人还没有回复，请先不要再吃一次哦。"
+FAMILY_NO_ANSWER = "我在等待家人确认，请先不要再吃一次哦。"
 RETRY_LIMIT = "我请家人来帮忙您吃药哦。"
 INTAKE_LOW = "我没办法确认您有没有吃药，我请家人确认一下。"   # said once a dose went to family at 31% (CONTRACT2)
 

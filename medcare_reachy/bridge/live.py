@@ -17,11 +17,12 @@ Messages (JSON text frames carry a "type"; binary frames are PCM16 mono at 16 kH
   opening, which it says itself); GPT-Live's voice; flush (drop what is queued, now); say {speech_text, reason, clip}
   (Reachy says it itself through the same queue: from its kept copy in the live voice when `clip` {id, key} names
   one the robot has under that key, bridge/lines.py, else with its own Matcha voice); paused (GPT-Live was closed
-  until the patient speaks again);
+  until the patient speaks again); words {hers, yours} (the subtitles) and `text` beside speech_text, only for a body
+  with a screen (subtitles.py);
   not_seen (a speech signal changed nothing: the camera has not recognised the patient lately); fallback {reason,
   conversation_id}; end {reason, risk}; and, from 0.11.0, the GPT-Live agent's tool requests (the server's
-  agent_bridge): camera {request_id}, answered with frame {request_id, jpeg (base64), width, height, captured_at}
-  or {request_id, error}; emote {request_id, preset}, answered with emote_result {request_id, ok, result | error};
+  agent_bridge): camera {request_id, who}, answered with frame {request_id, jpeg (base64), width, height, captured_at}
+  or {request_id, error}, and with `who` from a robot that has a face service `known`, the names in that frame (0.18.48); emote {request_id, preset}, answered with emote_result {request_id, ok, result | error};
   emotion {request_id}, answered with emotion_result {request_id, available, fused, fer, ser, ter, branches ...}
   (multimodal/engine.py report(), the engine session.py hands the chat as `mood`). The camera and the emotes run on
   reachy_hardware.ReachyMiniHardware (the camera worker, the motion worker), never on the audio loops.
@@ -63,7 +64,7 @@ import numpy as np
 
 from medcare_reachy.settings_store import (DEFAULT_SPEAKER_LEAD as SPEAKER_LEAD_SECONDS,
                                          MAX_SPEAKER_LEAD as SPEAKER_LEAD_MAX_SECONDS)
-from medcare_reachy.bridge import __version__, gestures
+from medcare_reachy.bridge import __version__, gestures, subtitles
 from medcare_reachy.bridge.background_tasks import track_task
 from medcare_reachy.bridge.live_listening import FEATURE, LiveListening
 from medcare_reachy.bridge.media import LIVE_PTS_RESYNC_SECONDS, ONSET_LEVEL, read_wav, resample
@@ -102,6 +103,7 @@ MIC_IDLE_SECONDS = 0.005       # no microphone samples yet: look again after thi
 MIC_BACKLOG_SECONDS = 1.0
 MIC_BACKLOG_FRAMES = round(MIC_BACKLOG_SECONDS * RATE / FRAME_SAMPLES)   # 25 frames of 40 ms
 MIC_STALL_SECONDS = 0.2
+KNOWN_FACES_SECONDS = 2.5      # the face service names who is in a frame within this; the server waits 5 s for the frame
 HARDWARE_STOP_SECONDS = 6.0  # the chat's end waits this long for a running emote to finish (reachy_hardware.shutdown)
 LATE_RESET_SECONDS = 0.1       # the speaker's clock this late: start afresh, never burst (TCU reachy_audio.py:125)
 # The speaker lead (robot app 0.18.8, the settings page's speaker_lead_seconds): queued sound (GPT-Live's voice once it
@@ -140,7 +142,9 @@ SPEECH_SIGNAL_GAP_SECONDS = 1.0
 SPEECH_ECHO_GUARD_SECONDS = 0.75
 # What this app does with the server's attention gate (0.15.1), announced in `start` so the server sends `react` and
 # `footing` only to a robot that knows them (an older one would log every unknown message)
-FEATURES = ("react", "footing", FEATURE)
+# family_answer: it goes to the chat without waiting for family, so the server says their answer there
+FEATURES = ("react", "footing", FEATURE, "family_answer")
+PAGES = "pages"   # ... and that this body has a screen for the server's pages (`page`): only Kebbi has a show_page
 REACTIONS = gestures.PULSES
 
 # A kept line in the live voice (bridge/lines.py) is queued in pieces this long, the next one once the last is
@@ -574,7 +578,9 @@ class LiveChat:
                 log.warning("live chat: no connection to the server (%r); Reachy uses the text chat", exc)
                 return LiveOutcome("fallback", CONNECT_FAILED, None)
             await self._send({"type": "start", "task_id": task_id, "language": language, "rate": RATE,
-                              "bridge_version": __version__, "features": list(FEATURES)})
+                              "bridge_version": __version__,
+                              "features": [*FEATURES, *([PAGES] if hasattr(self.robot, "show_page") else []),
+                                           *([subtitles.FEATURE] if subtitles.has_screen(self.robot) else [])]})
             self._speaker_task = asyncio.create_task(self._play_loop(), name="live-speaker")
             reaction = getattr(self.robot, "petting_chat", None)
             if callable(reaction):
@@ -735,7 +741,8 @@ class LiveChat:
                 self._companion = True
                 clip = message.get("clip")
                 self._wake_ack_pending = self.wake
-                said = self._start_say(opening, "opening", clip if isinstance(clip, dict) else None)
+                said = self._start_say(opening, "opening", clip if isinstance(clip, dict) else None,
+                                       message.get("text"))
                 if self.wake and said is not None:
                     # A wake call's wake_ack: GPT-Live may start at once from the words said with the name, and its
                     # voice waits behind this line (_audio)
@@ -750,7 +757,9 @@ class LiveChat:
         elif kind == "say":
             clip = message.get("clip")
             self._start_say(message.get("speech_text"), message.get("reason"),
-                            clip if isinstance(clip, dict) else None)
+                            clip if isinstance(clip, dict) else None, message.get("text"))
+        elif kind == "words":
+            subtitles.show(self.robot, str(message.get("hers") or ""), str(message.get("yours") or ""))
         elif kind == "paused":
             # GPT-Live was closed until the patient speaks again. What it said still plays out; Reachy's "speak"
             # gesture ends with its sound, as after every reply (_after_block), so it holds still and listens.
@@ -772,6 +781,8 @@ class LiveChat:
             self._start_request(self._stop_dance_request(message))
         elif kind == "express":
             self._start_request(self._express_request(message), motion=True)
+        elif kind == "page":
+            self._start_request(self._page_request(message))
         elif kind == "react":
             self._react(message)
         elif kind == "footing":
@@ -819,6 +830,23 @@ class LiveChat:
                 log.warning("live chat %s: the camera tool request failed (%s)", self.conversation_id,
                             type(error).__name__)
                 answer["error"] = (str(error) or type(error).__name__)[:80]
+            known_faces = getattr(self.robot, "known_faces", None)   # Kebbi's greeter; Reachy has no face service
+            if message.get("who") and known_faces is not None and "jpeg" in answer:
+                try:
+                    answer["known"] = await asyncio.wait_for(self._run_blocking(known_faces, jpeg), KNOWN_FACES_SECONDS)
+                except Exception as error:   # the picture still answers
+                    log.warning("live chat %s: nobody could be named (%s)", self.conversation_id, type(error).__name__)
+        await self._send(answer)
+
+    async def _page_request(self, message: dict) -> None:
+        """A page of the web app on the robot's own screen, or down / up / close of the open one. The server decided who
+        may see it; `account`: the only login it is for."""
+        answer = {"type": "page_result", "request_id": message.get("request_id"), "ok": False}
+        try:
+            answer["error"] = self.robot.show_page(str(message.get("go") or ""), message.get("account"))
+            answer["ok"] = answer["error"] is None
+        except Exception as error:
+            answer["error"] = type(error).__name__
         await self._send(answer)
 
     async def _emote_request(self, message: dict) -> None:
@@ -1007,11 +1035,12 @@ class LiveChat:
             await self._send(self._outbox.popleft())
 
     # ── Reachy's own lines ───────────────────────────────────────────────
-    def _start_say(self, text, reason, clip=None) -> asyncio.Task | None:
+    def _start_say(self, text, reason, clip=None, shown=None) -> asyncio.Task | None:
         """Reachy's own line: from its kept copy in the live voice when `clip` names one the cache has (the server's
         `clip` {id, key}: only under that key; a bare id: any key, and a bare id comes only from stop(), since the
         ready and say handlers pass the server's field on only as a dict), else synthesised by Matcha one chunk at a
-        time. The copy plays even when Matcha is off; without a copy and without Matcha the line is lost."""
+        time. The copy plays even when Matcha is off; without a copy and without Matcha the line is lost. `shown`: the
+        same line as it is written, for the screen (`text` is written for a voice)."""
         if self.wake_move is not None and (not self.wake_move.task.done() or (
                 reason == "opening" and self.wake_ack is not None and not self.wake_ack.done())):
             async def after_wake():
@@ -1021,7 +1050,7 @@ class LiveChat:
                         await asyncio.shield(self.wake_ack)
                 except Exception:
                     return   # the speaker loop and session report this same failed wake; no line follows it
-                said = self._start_say(text, reason, clip)
+                said = self._start_say(text, reason, clip, shown)
                 if said is not None:
                     await said
             task = asyncio.create_task(after_wake(), name="wake-say")
@@ -1035,6 +1064,7 @@ class LiveChat:
             log.warning("live chat %s: Reachy cannot say its %s line (no voice or no text)",
                         self.conversation_id, reason)
             return None
+        subtitles.show(self.robot, shown or text or "")
         self._saying += 1
         still = reason == "risk"
         self._help_asked = self._help_asked or still

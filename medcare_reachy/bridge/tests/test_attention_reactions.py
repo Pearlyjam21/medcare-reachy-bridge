@@ -40,7 +40,7 @@ def test_the_bystander_posture_turns_toward_the_side_lowers_a_touch_and_relaxes_
 
 
 def test_gesture_vocabularies_have_one_owner():
-    assert live.REACTIONS is gestures.PULSES and live.FEATURES == ("react", "footing", live.FEATURE)
+    assert live.REACTIONS is gestures.PULSES and live.FEATURES == ("react", "footing", live.FEATURE, "family_answer")
     owner = Path(gestures.__file__).resolve()
     root = owner.parents[1]
     duplicates = []

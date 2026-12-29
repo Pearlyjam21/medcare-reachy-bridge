@@ -223,6 +223,41 @@ def test_the_waiver_ends_when_the_server_pauses_the_live_chat_or_answers_not_see
     assert not h.slot._wake_waived(h.clock.t)
 
 
+# ── a visitor's chat (0.18.47) ───────────────────────────────────────────
+def visitor(chat=None, live=True):
+    h = Harness({**wake_task(live=live), "guest": True}, voice=True, speaker=True,
+                **({"live_chat": chat.factory} if chat is not None else {}))
+    h.lines.files["wake_ack"] = (Path("wake_ack.wav"), "kw")
+    return h
+
+
+def test_a_visitor_is_heard_for_the_whole_chat_whoever_the_camera_sees():
+    h = visitor(live=False)
+    h.tick()
+    h.tick()
+    h.see(identity_status="verified")                   # the patient walks by
+    h.tick()
+    h.slot.wake_call_off()
+    h.clock.t += WAKE_WAIVER_SECONDS + VOICE_SEEN_SECONDS + 1
+    assert h.slot.guest and accepts(h) and h.slot.wake_waiver_ended is None
+
+
+def test_a_visitor_who_has_gone_ends_the_chat_also_with_the_patient_in_view():
+    chat = QuietChat(lambda: h.clock.t - WAKE_QUIET_SECONDS)
+    h = visitor(chat)
+    h.tick()
+    h.slot.state, h.slot.seen_at = session_module.CHECKIN, h.clock.t
+    assert h.slot._companion_ending(h.clock.t, chat) == "patient_left"
+    h.slot.guest = False                                # the patient's own wake chat goes on while they are in view
+    h.slot.companion_since = h.clock.t
+    assert h.slot._companion_ending(h.clock.t, chat) is None
+
+
+def test_only_a_wake_task_can_be_a_visitor_s():
+    assert not Harness({**make_task([], reason="checkin", checkin=True), "guest": True}).slot.guest
+    assert not woken().slot.guest
+
+
 # ── a false wake rests ───────────────────────────────────────────────────
 class QuietChat(FakeLiveChat):
     """A live chat that reports when it last had sound or a voice (LiveChat.quiet_since)."""

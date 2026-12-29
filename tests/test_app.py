@@ -825,7 +825,7 @@ def test_the_package_and_the_heartbeat_report_the_same_version():
     from medcare_reachy.bridge import __version__
 
     pyproject = Path(__file__).resolve().parents[1] / "pyproject.toml"
-    assert tomllib.loads(pyproject.read_text(encoding="utf-8"))["project"]["version"] == __version__ == "0.18.45"
+    assert tomllib.loads(pyproject.read_text(encoding="utf-8"))["project"]["version"] == __version__ == "0.18.51"
 
 
 def test_the_kept_lines_live_under_the_robot_users_home():

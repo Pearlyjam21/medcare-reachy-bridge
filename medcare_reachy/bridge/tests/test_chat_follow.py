@@ -2,6 +2,7 @@
 facade's gaze calls and refusals, ChatFollower's rules, the session's wiring (CHECKIN only, its holds and its ends),
 the settings switch, and the sibling fixes that stop motion after a motor error."""
 
+import ast
 import asyncio
 import logging
 import math
@@ -30,6 +31,7 @@ from medcare_reachy.bridge.tests.test_session_live import FakeLiveChat, live_tas
 
 MOTOR_ERROR = "Motor communication error! Check connections and power supply"
 BOX = [0.6, 0.3, 0.2, 0.25]   # a face right of the image's centre, a little high: centre (0.7, 0.425)
+GUEST = [0.1, 0.25, 0.2, 0.3]  # a visitor's face at the left (the server's look_box)
 EPS = 1e-6
 
 
@@ -1164,6 +1166,72 @@ def test_todays_chat_follows_from_its_hold_head_with_the_verified_box_only():
     assert len(spy.events) == count                                                     # nothing after the chat
 
 
+@pytest.mark.parametrize("identity", ["verified", "unknown"])
+def test_the_chat_looks_at_the_guest_the_server_names_and_else_at_the_patient(identity):
+    """21 Dec 2026: 小慈 looks at the visitor it greets or asks (look_box), then at the patient again."""
+    robot, spy = spied()
+    h = chatting(robot=robot, chat_follow=spy)
+    patient = BOX if identity == "verified" else None
+    h.see(identity_status=identity, target_box=patient, look_box=GUEST)
+    step(h)
+    assert spy.events[-2:] == [("resume",), ("update", GUEST)]
+    h.see(identity_status=identity, target_box=patient, look_box=None)                  # nobody to look at ...
+    step(h)
+    assert spy.events[-1] == ("update", patient)
+    h.see(identity_status=identity, target_box=patient)                                 # ... or an older server
+    step(h)
+    assert spy.events[-1] == ("update", patient)
+
+
+def test_a_guest_changes_no_other_rule_of_the_following():
+    robot, spy = spied()
+    h = chatting(robot=robot, chat_follow=spy)
+    h.see(identity_status="verified", target_box=BOX, look_box=GUEST, candidate={"kind": "hand_to_mouth"})
+    step(h)
+    assert spy.events[-1] == ("pause", "a hand-to-mouth check needs a still camera")
+    h.see(identity_status="verified", target_box=BOX, look_box=GUEST)
+    h.clock.t += session_module.CHAT_FOLLOW_STALE_SECONDS + 0.5                         # the camera stalled
+    step(h)
+    assert spy.events[-1] == ("update", None)
+    h.see(session_id="another", identity_status="verified", target_box=BOX, look_box=GUEST)
+    step(h)
+    assert spy.events[-1] == ("update", None)
+
+
+def test_the_head_goes_to_the_guest_and_back_to_the_patient_settled_and_on_two_boxes():
+    head = Head()
+    head.angles = lambda u, v: (40.0, 2.0) if u < 0.5 else (-10.0, 2.0)
+    follower, head, t = chat_follower(head)
+    follower.start()
+    t["now"] += CHAT_SETTLE_SECONDS + 0.01
+    guest = [[0.1 + n * 0.001, *GUEST[1:]] for n in range(2)]
+    assert feed(follower, t, [box(1), box(2)]) == [False, True]
+    assert feed(follower, t, [guest[0]]) == [False]                                     # settling from the turn
+    assert feed(follower, t, [guest[1], guest[0]]) == [False, True]
+    assert feed(follower, t, [box(3), box(4), box(5)]) == [False, False, True]
+    assert head.asked() == [("gaze", -10.0, 2.0), ("gaze", 25.0, 2.0), ("gaze", -10.0, 2.0)]   # 25° at most
+
+
+def test_a_guest_never_counts_as_the_patient_in_view():
+    robot, spy = spied()
+    h = chatting(robot=robot, chat_follow=spy)
+    before = h.slot.seen_at
+    h.clock.t += 5.0
+    h.see(identity_status="unknown", target_box=None, look_box=GUEST)
+    step(h)
+    h.slot._latest()
+    assert spy.events[-1] == ("update", GUEST) and h.slot.seen_at == before
+
+
+def test_the_guest_s_box_is_read_in_exactly_one_place_in_the_robot_app():
+    """Only follow.chat_box: identity, the emotion, seen_at and a dose watch never look at a visitor's box."""
+    root = Path(session_module.__file__).resolve().parents[1]
+    readers = [path.relative_to(root).as_posix() for path in root.rglob("*.py")
+               if "tests" not in path.relative_to(root).parts
+               for node in ast.walk(ast.parse(path.read_bytes())) if getattr(node, "value", None) == "look_box"]
+    assert readers == ["bridge/follow.py"]
+
+
 def test_the_following_holds_for_a_hand_to_mouth_check_a_dance_and_a_closing_or_help_line():
     robot, spy = spied()
     h = chatting(robot=robot, chat_follow=spy)
@@ -1279,8 +1347,9 @@ def test_never_while_searching_prompting_watching_or_waiting_for_family():
     h.see(identity_status="verified", target_box=BOX)
     h.tick()
     assert h.slot.state == "WATCHING" and spy.events == []
+    h.see(identity_status="verified", target_box=BOX, look_box=GUEST)
     step(h)                                                                             # the task too: nothing
-    assert spy.events == []
+    assert spy.events == [] and h.slot.chat_face() is None                              # nor Kebbi's eyes
     robot2, spy2 = spied()
     h2 = waiting(robot=robot2, chat_follow=spy2)
     for _ in range(5):

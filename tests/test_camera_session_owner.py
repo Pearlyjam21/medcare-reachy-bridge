@@ -94,6 +94,7 @@ def test_chat_follow_preserves_answer_filter_and_freshness(monitor, latest, at, 
     s.chat_follow = SimpleNamespace(active=True, resume=lambda: None, update=updates.append)
     s.done, s.state, s.stop_reason = False, session.CHECKIN, None
     s.live, s.chat_id = None, "chat"
+    s.chat_face = lambda: session.SlotSession.chat_face(s)
     s.clock = SimpleNamespace(monotonic=lambda: 100.0)
     s._follow_hold_reason = lambda chat, answer: held_answers.append(answer)
 

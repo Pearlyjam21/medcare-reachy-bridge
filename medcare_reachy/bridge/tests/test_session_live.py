@@ -14,9 +14,10 @@ from medcare_reachy.bridge import session as session_module
 from medcare_reachy.bridge.live import LiveChat, LiveOutcome
 from medcare_reachy.bridge.lines import LINE_IDS, LineCache
 from medcare_reachy.bridge.session import (
-    CAMERA_LOST_SECONDS, CHECKIN_GREETING, COMPANION_CAPTURE_FPS, MEDICINE_LINE, REST_AFTER_SECONDS, REST_LINE,
+    CAMERA_LOST_SECONDS, CHECKIN_GREETING, COMPANION_CAPTURE_FPS, FAMILY_NO_ANSWER, MEDICINE_LINE, REST_AFTER_SECONDS, REST_LINE,
     VOICE_SEEN_SECONDS, open_live_chat)
 from medcare_reachy.bridge.tests.fakes import FakeSocket, FakeSpeaker, Harness, dose, make_task, refuse_stat
+from medcare_reachy.bridge.tests.test_session_intake import file_for_family
 from medcare_reachy.bridge.tests.test_live import BrokenLines, HELP, inline, kept_wav, no_wait, said, until
 
 RECORDED = {"event_id": "ev1", "status": "taken"}
@@ -324,6 +325,25 @@ def test_a_voice_near_a_sighting_counts_for_the_live_companions_rest_rule():
     chat.during = talks_in_view
     h.tick()
     assert h.slot.heard_at == start + 100 + VOICE_SEEN_SECONDS and chat.stops == []
+
+
+@pytest.mark.parametrize("fields, after", [({"family_answer": True}, "CHECKIN"), ({}, "AWAIT_FAMILY"),
+                                           ({"family_answer": True, "live": False}, "AWAIT_FAMILY"),
+                                           ({"family_answer": True, "microphone": False}, "AWAIT_FAMILY")])
+def test_after_the_pill_the_chat_starts_at_once_when_the_server_says_familys_answer_in_it(fields, after):
+    chat = FakeLiveChat()
+    task = live_task([dose(1)], **{key: value for key, value in fields.items() if key != "family_answer"})
+    h = Harness({**task, **({"family_answer": True} if "family_answer" in fields else {})}, voice=True, speaker=True,
+                live_chat=chat.factory)
+    h.find_patient()
+    file_for_family(h)
+    h.tick()
+    assert h.slot.state == after
+    now = after == "CHECKIN"
+    assert (FAMILY_NO_ANSWER["zh-TW"] in h.speaker.said) is now   # "don't take it again" comes before the chat
+    assert bool(h.app.named("family_answer")) is not now
+    h.tick()
+    assert chat.runs == ([("task-1", "zh-TW")] if now else [])
 
 
 def test_a_due_medicine_ends_the_live_chat_with_reachys_line():

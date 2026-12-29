@@ -12,8 +12,9 @@ In a chat (0.18.5, the user's decisions of 16 Nov 2026), `ChatFollower` aims the
 (gestures.py: set_target only, never a goto, never a halt, at GAZE_MAX_SPEED_DEG at most within GAZE_LIMITS), so the
 speaking antennas, the postures, reactions and footing ride on it and 小慈 keeps looking at the patient while it speaks.
 With checkin_gestures off, the gaze takes over the measured pose, as medicine does, at the chat's pace.
-It takes only the verified patient's box. The server refreshes that box about twice a second, from a frame taken a
-little earlier, so after the gaze last moved it ignores boxes until the gaze has stood still CHAT_SETTLE_SECONDS, and
+It takes chat_box() alone: the guest's box the server sends while 小慈 greets or asks a visitor (`look_box`, 0.18.46),
+else the verified patient's. The server refreshes that box about twice a second, from a frame taken a little earlier,
+so after the gaze last moved it ignores boxes until the gaze has stood still CHAT_SETTLE_SECONDS, and
 then acts only on a box that changed (a new identity check, from a frame taken while the head stood still). The face's
 direction comes from the robot's calibrated camera (`angles(u, v)`: the head pose measured now plus the face's place
 in the image), so a posture's tilt is never chased away. It turns only when that direction is CHAT_DEADBAND_DEG or more
@@ -54,6 +55,13 @@ CHAT_CONFIRM_BOXES = 2        # ... on this many fresh boxes in a row: the gaze 
 CHAT_LOST_HOLD_SECONDS = 5.0  # no verified face this long: the gaze eases back to the front
 CHAT_LOG_SECONDS = 5.0        # one [FOLLOW] line per turn at most this often (the others are counted in the next)
 CHAT_STOP_WAIT_SECONDS = 1.0  # start() and stop() (the session's loop) wait at most this long for an update under way
+
+
+def chat_box(latest: dict) -> list | None:
+    """Whose face the chat looks at (0.18.46): the guest the server says 小慈 greets or asks (`look_box`), else the
+    verified patient (`target_box`), else None. The one reader of `look_box`: a dose watch, identity, the emotion and
+    seen_at know only the patient's box."""
+    return latest.get("look_box") or (latest.get("target_box") if latest.get("identity_status") == "verified" else None)
 
 
 class ChatFollower:

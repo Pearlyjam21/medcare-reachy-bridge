@@ -5,6 +5,7 @@ import logging
 import random
 from pathlib import Path
 
+from medcare_reachy.bridge import subtitles
 from medcare_reachy.bridge.media import wav_seconds
 
 log = logging.getLogger(__name__)
@@ -110,6 +111,9 @@ class ClipPlayer:
         if path is None:
             return False
         self.played.append(clip_id)
+        words = self.manifest["clips"].get(clip_id, {}).get(self.dir.name)
+        if words:   # a medicine's own clip is not in the list: the session shows its words
+            subtitles.show(self.robot, words)
         return bool(self.robot.play_clip(path))
 
     def start(self, clip_id: str) -> float | None:

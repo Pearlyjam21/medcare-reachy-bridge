@@ -10,7 +10,7 @@ import time
 import numpy as np
 import pytest
 
-from medcare_reachy.bridge import reachy_hardware
+from medcare_reachy.bridge import live, reachy_hardware
 from medcare_reachy.bridge.reachy_hardware import EMOTE_PRESETS, HardwareError, ReachyMiniHardware
 from medcare_reachy.bridge.tests.fakes import FakeRobot
 from medcare_reachy.bridge.tests.test_live import Chat, inline, run, until
@@ -133,6 +133,43 @@ def test_the_server_camera_request_is_answered_with_a_base64_jpeg():
         answer = next(m for m in chat.sent() if m["type"] == "frame")
         assert answer["request_id"] == "r1" and (answer["width"], answer["height"]) == (640, 480)
         assert base64.b64decode(answer["jpeg"])[:2] == b"\xff\xd8"
+        chat.socket.serve({"type": "end", "reason": "finished"})
+        await task
+        await chat.live.hardware.shutdown()
+    run(scenario)
+
+
+@pytest.mark.parametrize("who, faces, known", [(True, lambda jpeg: ["小明"], ["小明"]), (False, lambda jpeg: ["小明"], None),
+                                               (True, lambda jpeg: 1 / 0, None), (True, None, None)])
+def test_only_a_question_who_is_there_names_the_people_in_the_frame(who, faces, known):
+    async def scenario():
+        chat = _chat_with_hardware(frame())
+        chat.robot.known_faces = faces
+        task = chat.start()
+        await chat.ready()
+        chat.socket.serve({"type": "camera", "request_id": "r1", "who": who})
+        await until(lambda: any(m.get("type") == "frame" for m in chat.sent()))
+        answer = next(m for m in chat.sent() if m["type"] == "frame")
+        assert answer.get("known") == known and answer["jpeg"] and "error" not in answer
+        chat.socket.serve({"type": "end", "reason": "finished"})
+        await task
+        await chat.live.hardware.shutdown()
+    run(scenario)
+
+
+@pytest.mark.parametrize("why", [None, "no_page_open"])
+def test_only_a_body_with_a_screen_says_so_and_shows_the_servers_pages(why):
+    async def scenario():
+        chat, shown = _chat_with_hardware(frame()), []
+        chat.robot.show_page = lambda go, account: shown.append((go, account)) or why
+        task = chat.start()
+        await chat.ready()
+        assert chat.sent()[0]["features"] == [*live.FEATURES, "pages"]
+        chat.socket.serve({"type": "page", "request_id": "p1", "go": "/today", "account": 7})
+        await until(lambda: any(m.get("type") == "page_result" for m in chat.sent()))
+        answer = next(m for m in chat.sent() if m["type"] == "page_result")
+        assert answer == {"type": "page_result", "request_id": "p1", "ok": why is None, "error": why}
+        assert shown == [("/today", 7)]
         chat.socket.serve({"type": "end", "reason": "finished"})
         await task
         await chat.live.hardware.shutdown()

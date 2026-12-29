@@ -65,7 +65,7 @@ from typing import NamedTuple
 
 import numpy as np
 
-from medcare_reachy.bridge import audio_format
+from medcare_reachy.bridge import audio_format, subtitles
 from medcare_reachy.bridge.media import resample
 
 log = logging.getLogger(__name__)
@@ -1154,6 +1154,10 @@ class DoneListener:
                     if mode == "done":
                         self._log_done(speech, source, decode, "dropped while muted")
                     continue
+            with self._lock:
+                echo = self._is_echo((text or "").strip(), began)
+            if text and not echo:
+                subtitles.show(self.robot, yours=text.strip())
             with self._lock:
                 if self._mode == "chat":
                     text = self._patients_words((text or "").strip(), began)
